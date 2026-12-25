@@ -32,7 +32,7 @@ export function LandingPreview({
               <div className="font-bold text-[17px] leading-tight tracking-tight text-[#2D2A26]">
                 友局 <span className="font-medium text-[#9B8E7E] text-sm">GatherBoard</span>
               </div>
-              <div className="text-[11px] text-[#8E8273] hidden sm:block">好朋友的休假重合日历与组局手账</div>
+              <div className="text-[11px] text-[#8E8273] hidden sm:block">好朋友的日程日历与组局手账</div>
             </div>
           </div>
 
@@ -130,7 +130,7 @@ export function LandingPreview({
 
             <div className="grid grid-cols-2 gap-3 pt-3">
               {[
-                { icon: CalendarDays, label: '休假重合日历', desc: '高亮多人有空日期', color: 'text-[#1E7A5B] bg-[#ECF8F3]' },
+                { icon: CalendarDays, label: '友局日程日历', desc: '融合空闲热力与活动日程', color: 'text-[#1E7A5B] bg-[#ECF8F3]' },
                 { icon: CarFront, label: '顺路拼车占座', desc: '实时余位不超员', color: 'text-[#1D6FA5] bg-[#E9F5FE]' },
                 { icon: CheckSquare, label: '物资待办认领', desc: '带牌带吃的防漏带', color: 'text-[#6A3EC8] bg-[#F2ECFE]' },
                 { icon: ReceiptText, label: '按需 AA 算账', desc: '自动最少转账方案', color: 'text-[#C8532B] bg-[#FFF0E8]' },

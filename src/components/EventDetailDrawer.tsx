@@ -85,6 +85,8 @@ interface EventDetailDrawerProps {
   settlements: SettlementDoc[];
   comments: CommentDoc[];
   activityLogs: ActivityLogDoc[];
+  initialOccurrenceKey?: string | null;
+  focusSlotId?: string | null;
   onClose: () => void;
   onEdit: () => void;
   onNotify: (msg: string, isError?: boolean) => void;
@@ -107,13 +109,41 @@ export function EventDetailDrawer({
   settlements,
   comments,
   activityLogs,
+  initialOccurrenceKey,
+  focusSlotId,
   onClose,
   onEdit,
   onNotify,
   onLogActivity,
 }: EventDetailDrawerProps) {
-  const occurrences = useMemo(() => getUpcomingOccurrences(event, 4), [event]);
-  const [occurrenceKey, setOccurrenceKey] = useState<string>(occurrences[0] || 'once');
+  const occurrences = useMemo(() => {
+    const base = getUpcomingOccurrences(event, 4);
+    if (
+      event.timeMode === 'recurring' &&
+      initialOccurrenceKey &&
+      initialOccurrenceKey !== 'once' &&
+      !base.includes(initialOccurrenceKey)
+    ) {
+      return [...base, initialOccurrenceKey].sort();
+    }
+    return base;
+  }, [event, initialOccurrenceKey]);
+  const [occurrenceKey, setOccurrenceKey] = useState<string>(
+    initialOccurrenceKey && occurrences.includes(initialOccurrenceKey)
+      ? initialOccurrenceKey
+      : occurrences[0] || 'once'
+  );
+  useEffect(() => {
+    if (event.timeMode !== 'recurring') {
+      setOccurrenceKey('once');
+      return;
+    }
+    if (initialOccurrenceKey && initialOccurrenceKey !== 'once' && occurrences.includes(initialOccurrenceKey)) {
+      setOccurrenceKey(initialOccurrenceKey);
+      return;
+    }
+    setOccurrenceKey((prev) => (occurrences.includes(prev) ? prev : occurrences[0] || 'once'));
+  }, [event.id, event.timeMode, initialOccurrenceKey, occurrences]);
   const effectiveOcc = occurrences.includes(occurrenceKey) ? occurrenceKey : occurrences[0] || 'once';
 
   const [activeTab, setActiveTab] = useState<'rsvp' | 'carpool' | 'checklist' | 'aa' | 'chat'>('rsvp');
@@ -845,6 +875,7 @@ export function EventDetailDrawer({
                       .map((a) => a.memberId)
                   ).size;
                   const isWinner = event.selectedSlotId === slot.id;
+                  const isFocused = !isWinner && focusSlotId === slot.id;
 
                   return (
                     <div
@@ -852,6 +883,8 @@ export function EventDetailDrawer({
                       className={`rounded-2xl p-3 border transition ${
                         isWinner
                           ? 'bg-[#ECF8F3] border-[#69C8A0]'
+                          : isFocused
+                          ? 'bg-white border-[#1D6FA5] ring-2 ring-[#1D6FA5]/20'
                           : 'bg-white border-[#DCEBF7]'
                       }`}
                     >

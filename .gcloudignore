@@ -20,3 +20,5 @@ node_modules/.cache/
 /firebase-blueprint.json
 /docs/
 /README.md
+/CHANGELOG.md
+/.github/
