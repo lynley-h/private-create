@@ -1,0 +1,501 @@
+rules_version = '2';
+
+// Assumed Data Model:
+// - /circles/{circleId}: server-managed circle root { name, inviteCode, inviteEnabled, ownerId, adminIds, memberIds, createdAt, updatedAt }
+// - /circleInvites/{inviteCode}: server-only invite lookup { circleId, enabled, createdAt }
+// - /circles/{circleId}/members/{memberUid}: non-PII display profile { uid, circleId, nickname, avatarEmoji, avatarColor, role, isRemoved, joinedAt, lastSeenAt }
+// - /circles/{circleId}/availabilities/{availId}: { circleId, memberId, kind, startDate, endDate, weekdays, timeHint, note, createdAt, updatedAt }
+// - /circles/{circleId}/events/{eventId}: { circleId, creatorId, title, category, timeMode, startAt, endAt, recurrenceFreq, recurrenceWeekday, recurrenceTime, recurrenceDurationMins, candidateSlots, selectedSlotId, location, description, editPolicy, isLocked, isPinned, aaEnabled, aaLocked, status, createdAt, updatedAt }
+// - /circles/{circleId}/pollVotes/{voteId}: ID=${eventId}_${memberId} { circleId, eventId, memberId, slotIds, updatedAt }
+// - /circles/{circleId}/rsvps/{rsvpId}: ID=${eventId}_${occurrenceKey}_${memberId} { circleId, eventId, occurrenceKey, memberId, response, arrivalMode, lateTime, leaveTime, plusOnes, note, createdAt, updatedAt }
+// - /circles/{circleId}/carpools/{carpoolId}: { circleId, eventId, occurrenceKey, driverId, type, routeInfo, departTime, totalSeats, note, passengers, createdAt, updatedAt }
+// - /circles/{circleId}/checklist/{itemId}: { circleId, eventId, occurrenceKey, createdBy, category, title, ownerMemberId, isDone, createdAt, updatedAt }
+// - /circles/{circleId}/expenses/{expenseId}: server-written AA bill item (Admin SDK validated)
+// - /circles/{circleId}/settlements/{settlementId}: server-written AA transfer confirmation (Admin SDK validated)
+// - /circles/{circleId}/comments/{commentId}: { circleId, eventId, occurrenceKey, authorId, content, createdAt, updatedAt }
+// - /circles/{circleId}/activityLogs/{logId}: { circleId, eventId, actorMemberId, actionType, summary, createdAt }
+//
+// Access Matrix:
+// - circleInvites: deny all client reads/writes (Admin SDK only)
+// - circles: get/list for active memberIds; deny all client writes (Admin SDK only)
+// - members: read for circle members; update own non-privileged profile fields (nickname, avatarEmoji, avatarColor, lastSeenAt); create/delete server-only
+// - availabilities: read for circle members; create own; update own; delete own or circle admin
+// - events: read for circle members; create own (isPinned forced false unless admin; isLocked/aaLocked false; status active; selectedSlotId ''); update by admin (all mutable fields), creator (all except isPinned), or circle member (unlocked active all_members co-edit or enabling aaEnabled on active unlocked event); delete by creator or admin
+// - pollVotes: read for circle members; create own with deterministic ID; update own; delete own or circle admin
+// - rsvps: read for circle members; create own with deterministic ID; update own; delete own or circle admin
+// - carpools: read for circle members; create own with empty passengers & valid type/totalSeats; update by driver (cannot shrink totalSeats with passengers); delete by driver or admin (passengers immutable on client, mutated via Admin SDK transaction)
+// - checklist: read for circle members; create own (unassigned or self-claimed, isDone == false); update by creator/admin (full, preserving existing owner even if removed), current owner (ownerMemberId/isDone/updatedAt), or unassigned self-claim (ownerMemberId/isDone/updatedAt); delete by creator or admin
+// - expenses: read for circle members; deny all client writes (Admin SDK validated)
+// - settlements: read for circle members; deny all client writes (Admin SDK transactional state machine)
+// - comments: read for circle members; create own; update own; delete own or admin
+// - activityLogs: read for circle members; create own append-only with client-only allowlisted actionType, eventExists for event-scoped actions, and createdAt == request.time; update/delete denied
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function circlePath(circleId) {
+      return /databases/$(database)/documents/circles/$(circleId);
+    }
+
+    function circleData(circleId) {
+      return get(circlePath(circleId)).data;
+    }
+
+    function isCircleMember(circleId) {
+      return isAuthenticated()
+        && exists(circlePath(circleId))
+        && request.auth.uid in circleData(circleId).memberIds;
+    }
+
+    function isCircleAdmin(circleId) {
+      return isAuthenticated()
+        && exists(circlePath(circleId))
+        && request.auth.uid in circleData(circleId).adminIds;
+    }
+
+    function eventPath(circleId, eventId) {
+      return /databases/$(database)/documents/circles/$(circleId)/events/$(eventId);
+    }
+
+    function eventExists(circleId, eventId) {
+      return eventId is string
+        && eventId.size() >= 1
+        && eventId.size() <= 128
+        && eventId.matches('^[^/]+$')
+        && exists(eventPath(circleId, eventId));
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isDateStr(val) {
+      return val is string && val.size() == 10 && val.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
+    function isValidOccurrenceKey(val) {
+      return val is string && val.matches('^(once|[0-9]{4}-[0-9]{2}-[0-9]{2})$');
+    }
+
+    function isHexColor(val) {
+      return val is string && val.size() == 7 && val.matches('^#[0-9a-fA-F]{6}$');
+    }
+
+    function isNonBlank(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen && val.trim().size() >= 1;
+    }
+
+    function isValidSlot(s) {
+      return s is map
+        && s.keys().hasAll(['id', 'date', 'startTime', 'endTime', 'label'])
+        && s.keys().hasOnly(['id', 'date', 'startTime', 'endTime', 'label'])
+        && s.id is string && s.id.size() >= 1 && s.id.size() <= 60
+        && isDateStr(s.date)
+        && s.startTime is string && s.startTime.size() <= 20
+        && s.endTime is string && s.endTime.size() <= 20
+        && s.label is string && s.label.size() <= 80;
+    }
+
+    function isValidSlotId(v) {
+      return v is string && v.size() >= 1 && v.size() <= 60;
+    }
+
+    function isValidMember(data) {
+      return data.keys().hasAll(['uid', 'circleId', 'nickname', 'avatarEmoji', 'avatarColor', 'role', 'isRemoved', 'joinedAt', 'lastSeenAt'])
+        && data.keys().hasOnly(['uid', 'circleId', 'nickname', 'avatarEmoji', 'avatarColor', 'role', 'isRemoved', 'joinedAt', 'lastSeenAt'])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.circleId is string && data.circleId.size() >= 1 && data.circleId.size() <= 128
+        && isNonBlank(data.nickname, 30)
+        && isNonBlank(data.avatarEmoji, 12)
+        && isHexColor(data.avatarColor)
+        && data.role in ['owner', 'co_admin', 'member']
+        && data.isRemoved is bool
+        && data.joinedAt is timestamp
+        && data.lastSeenAt is timestamp;
+    }
+
+    function isValidAvailability(data) {
+      return data.keys().hasAll(['circleId', 'memberId', 'kind', 'startDate', 'endDate', 'weekdays', 'timeHint', 'note', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['circleId', 'memberId', 'kind', 'startDate', 'endDate', 'weekdays', 'timeHint', 'note', 'createdAt', 'updatedAt'])
+        && data.circleId is string && data.circleId.size() >= 1 && data.circleId.size() <= 128
+        && data.memberId is string && data.memberId.size() >= 1 && data.memberId.size() <= 128
+        && data.kind in ['single', 'recurring']
+        && isDateStr(data.startDate)
+        && isDateStr(data.endDate)
+        && data.startDate <= data.endDate
+        && data.weekdays is list && data.weekdays.size() <= 7
+        && data.weekdays.hasOnly([0, 1, 2, 3, 4, 5, 6])
+        && data.weekdays.toSet().size() == data.weekdays.size()
+        && ((data.kind == 'single' && data.weekdays.size() == 0) || (data.kind == 'recurring' && data.weekdays.size() >= 1))
+        && data.timeHint is string && data.timeHint.size() <= 40
+        && data.note is string && data.note.size() <= 200
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEvent(data) {
+      return data.keys().hasAll([
+          'circleId', 'creatorId', 'title', 'category', 'timeMode',
+          'startAt', 'endAt', 'recurrenceFreq', 'recurrenceWeekday',
+          'recurrenceTime', 'recurrenceDurationMins', 'candidateSlots',
+          'selectedSlotId', 'location', 'description', 'editPolicy',
+          'isLocked', 'isPinned', 'aaEnabled', 'aaLocked', 'status',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'circleId', 'creatorId', 'title', 'category', 'timeMode',
+          'startAt', 'endAt', 'recurrenceFreq', 'recurrenceWeekday',
+          'recurrenceTime', 'recurrenceDurationMins', 'candidateSlots',
+          'selectedSlotId', 'location', 'description', 'editPolicy',
+          'isLocked', 'isPinned', 'aaEnabled', 'aaLocked', 'status',
+          'createdAt', 'updatedAt'
+        ])
+        && data.circleId is string && data.circleId.size() >= 1 && data.circleId.size() <= 128
+        && data.creatorId is string && data.creatorId.size() >= 1 && data.creatorId.size() <= 128
+        && isNonBlank(data.title, 80)
+        && data.category in ['newyear', 'ski', 'game', 'dinner', 'other']
+        && data.timeMode in ['single', 'recurring', 'polling']
+        && data.startAt is string && data.startAt.size() <= 40
+        && data.endAt is string && data.endAt.size() <= 40
+        && data.recurrenceFreq in ['none', 'weekly', 'biweekly']
+        && data.recurrenceWeekday is int && data.recurrenceWeekday >= 0 && data.recurrenceWeekday <= 6
+        && data.recurrenceTime is string && data.recurrenceTime.size() <= 20
+        && data.recurrenceDurationMins is int && data.recurrenceDurationMins >= 15 && data.recurrenceDurationMins <= 1440
+        && data.candidateSlots is list && data.candidateSlots.size() <= 8
+        && (data.candidateSlots.size() < 1 || isValidSlot(data.candidateSlots[0]))
+        && (data.candidateSlots.size() < 2 || isValidSlot(data.candidateSlots[1]))
+        && (data.candidateSlots.size() < 3 || isValidSlot(data.candidateSlots[2]))
+        && (data.candidateSlots.size() < 4 || isValidSlot(data.candidateSlots[3]))
+        && (data.candidateSlots.size() < 5 || isValidSlot(data.candidateSlots[4]))
+        && (data.candidateSlots.size() < 6 || isValidSlot(data.candidateSlots[5]))
+        && (data.candidateSlots.size() < 7 || isValidSlot(data.candidateSlots[6]))
+        && (data.candidateSlots.size() < 8 || isValidSlot(data.candidateSlots[7]))
+        && data.selectedSlotId is string && data.selectedSlotId.size() <= 60
+        && data.location is string && data.location.size() <= 160
+        && data.description is string && data.description.size() <= 2000
+        && data.editPolicy in ['all_members', 'host_admin_only']
+        && data.isLocked is bool
+        && data.isPinned is bool
+        && data.aaEnabled is bool
+        && data.aaLocked is bool
+        && data.status in ['active', 'archived']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPollVote(data) {
+      return data.keys().hasAll(['circleId', 'eventId', 'memberId', 'slotIds', 'updatedAt'])
+        && data.keys().hasOnly(['circleId', 'eventId', 'memberId', 'slotIds', 'updatedAt'])
+        && data.circleId is string && data.circleId.size() >= 1 && data.circleId.size() <= 128
+        && data.eventId is string && data.eventId.size() >= 1 && data.eventId.size() <= 128
+        && data.memberId is string && data.memberId.size() >= 1 && data.memberId.size() <= 128
+        && data.slotIds is list && data.slotIds.size() <= 10
+        && data.slotIds.toSet().size() == data.slotIds.size()
+        && (data.slotIds.size() < 1 || isValidSlotId(data.slotIds[0]))
+        && (data.slotIds.size() < 2 || isValidSlotId(data.slotIds[1]))
+        && (data.slotIds.size() < 3 || isValidSlotId(data.slotIds[2]))
+        && (data.slotIds.size() < 4 || isValidSlotId(data.slotIds[3]))
+        && (data.slotIds.size() < 5 || isValidSlotId(data.slotIds[4]))
+        && (data.slotIds.size() < 6 || isValidSlotId(data.slotIds[5]))
+        && (data.slotIds.size() < 7 || isValidSlotId(data.slotIds[6]))
+        && (data.slotIds.size() < 8 || isValidSlotId(data.slotIds[7]))
+        && (data.slotIds.size() < 9 || isValidSlotId(data.slotIds[8]))
+        && (data.slotIds.size() < 10 || isValidSlotId(data.slotIds[9]))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRsvp(data) {
+      return data.keys().hasAll([
+          'circleId', 'eventId', 'occurrenceKey', 'memberId',
+          'response', 'arrivalMode', 'lateTime', 'leaveTime',
+          'plusOnes', 'note', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'circleId', 'eventId', 'occurrenceKey', 'memberId',
+          'response', 'arrivalMode', 'lateTime', 'leaveTime',
+          'plusOnes', 'note', 'createdAt', 'updatedAt'
+        ])
+        && data.circleId is string && data.circleId.size() >= 1 && data.circleId.size() <= 128
+        && data.eventId is string && data.eventId.size() >= 1 && data.eventId.size() <= 128
+        && isValidOccurrenceKey(data.occurrenceKey)
+        && data.memberId is string && data.memberId.size() >= 1 && data.memberId.size() <= 128
+        && data.response in ['going', 'maybe', 'cant']
+        && data.arrivalMode in ['full', 'late', 'early_leave', 'both']
+        && data.lateTime is string && data.lateTime.size() <= 20
+        && data.leaveTime is string && data.leaveTime.size() <= 20
+        && data.plusOnes is int && data.plusOnes >= 0 && data.plusOnes <= 10
+        && data.note is string && data.note.size() <= 200
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCarpool(data) {
+      return data.keys().hasAll([
+          'circleId', 'eventId', 'occurrenceKey', 'driverId',
+          'type', 'routeInfo', 'departTime', 'totalSeats',
+          'note', 'passengers', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'circleId', 'eventId', 'occurrenceKey', 'driverId',
+          'type', 'routeInfo', 'departTime', 'totalSeats',
+          'note', 'passengers', 'createdAt', 'updatedAt'
+        ])
+        && data.circleId is string && data.circleId.size() >= 1 && data.circleId.size() <= 128
+        && data.eventId is string && data.eventId.size() >= 1 && data.eventId.size() <= 128
+        && isValidOccurrenceKey(data.occurrenceKey)
+        && data.driverId is string && data.driverId.size() >= 1 && data.driverId.size() <= 128
+        && data.type in ['offer', 'request']
+        && isNonBlank(data.routeInfo, 200)
+        && data.departTime is string && data.departTime.size() <= 40
+        && data.totalSeats is int && data.totalSeats >= 0 && data.totalSeats <= 20
+        && ((data.type == 'offer' && data.totalSeats >= 1) || (data.type == 'request' && data.totalSeats == 0))
+        && data.note is string && data.note.size() <= 200
+        && data.passengers is list && data.passengers.size() <= 20
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidChecklistItem(data) {
+      return data.keys().hasAll([
+          'circleId', 'eventId', 'occurrenceKey', 'createdBy',
+          'category', 'title', 'ownerMemberId', 'isDone', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'circleId', 'eventId', 'occurrenceKey', 'createdBy',
+          'category', 'title', 'ownerMemberId', 'isDone', 'createdAt', 'updatedAt'
+        ])
+        && data.circleId is string && data.circleId.size() >= 1 && data.circleId.size() <= 128
+        && data.eventId is string && data.eventId.size() >= 1 && data.eventId.size() <= 128
+        && isValidOccurrenceKey(data.occurrenceKey)
+        && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128
+        && data.category in ['food', 'gear', 'booking', 'other']
+        && isNonBlank(data.title, 120)
+        && data.ownerMemberId is string && data.ownerMemberId.size() <= 128
+        && data.isDone is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidComment(data) {
+      return data.keys().hasAll(['circleId', 'eventId', 'occurrenceKey', 'authorId', 'content', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['circleId', 'eventId', 'occurrenceKey', 'authorId', 'content', 'createdAt', 'updatedAt'])
+        && data.circleId is string && data.circleId.size() >= 1 && data.circleId.size() <= 128
+        && data.eventId is string && data.eventId.size() >= 1 && data.eventId.size() <= 128
+        && isValidOccurrenceKey(data.occurrenceKey)
+        && data.authorId is string && data.authorId.size() >= 1 && data.authorId.size() <= 128
+        && isNonBlank(data.content, 1000)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidActivityLog(data) {
+      return data.keys().hasAll(['circleId', 'eventId', 'actorMemberId', 'actionType', 'summary', 'createdAt'])
+        && data.keys().hasOnly(['circleId', 'eventId', 'actorMemberId', 'actionType', 'summary', 'createdAt'])
+        && data.circleId is string && data.circleId.size() >= 1 && data.circleId.size() <= 128
+        && data.eventId is string && data.eventId.size() <= 128
+        && data.actorMemberId is string && data.actorMemberId.size() >= 1 && data.actorMemberId.size() <= 128
+        && data.actionType in [
+          'availability_added', 'event_created', 'event_updated', 'event_lock',
+          'event_locked', 'event_archive', 'rsvp_updated', 'carpool_added',
+          'checklist_added', 'checklist_claim', 'aa_enabled', 'aa_lock'
+        ]
+        && isNonBlank(data.summary, 300)
+        && data.createdAt is timestamp;
+    }
+
+    match /circleInvites/{inviteCode} {
+      allow read, write: if false;
+    }
+
+    match /circles/{circleId} {
+      allow get, list: if isAuthenticated() && request.auth.uid in resource.data.memberIds;
+      allow write: if false;
+
+      match /members/{memberUid} {
+        allow get, list: if isCircleMember(circleId);
+        allow create, delete: if false;
+        allow update: if isCircleMember(circleId)
+          && request.auth.uid == memberUid
+          && isValidMember(request.resource.data)
+          && areImmutableFieldsUnchanged(['uid', 'circleId', 'role', 'isRemoved', 'joinedAt'])
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['nickname', 'avatarEmoji', 'avatarColor', 'lastSeenAt']);
+      }
+
+      match /availabilities/{availId} {
+        allow get, list: if isCircleMember(circleId);
+        allow create: if isCircleMember(circleId)
+          && isValidAvailability(request.resource.data)
+          && request.resource.data.circleId == circleId
+          && request.resource.data.memberId == request.auth.uid;
+        allow update: if isCircleMember(circleId)
+          && isValidAvailability(request.resource.data)
+          && areImmutableFieldsUnchanged(['circleId', 'memberId', 'createdAt'])
+          && resource.data.memberId == request.auth.uid;
+        allow delete: if isCircleMember(circleId)
+          && (resource.data.memberId == request.auth.uid || isCircleAdmin(circleId));
+      }
+
+      match /events/{eventId} {
+        allow get, list: if isCircleMember(circleId);
+        allow create: if isCircleMember(circleId)
+          && isValidEvent(request.resource.data)
+          && request.resource.data.circleId == circleId
+          && request.resource.data.creatorId == request.auth.uid
+          && (request.resource.data.isPinned == false || isCircleAdmin(circleId))
+          && request.resource.data.isLocked == false
+          && request.resource.data.aaLocked == false
+          && request.resource.data.status == 'active'
+          && request.resource.data.selectedSlotId == '';
+        allow update: if isCircleMember(circleId)
+          && isValidEvent(request.resource.data)
+          && areImmutableFieldsUnchanged(['circleId', 'creatorId', 'createdAt'])
+          && (
+            isCircleAdmin(circleId)
+            || (
+              resource.data.creatorId == request.auth.uid
+              && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['isPinned'])
+            )
+            || (
+              resource.data.status == 'active'
+              && resource.data.editPolicy == 'all_members'
+              && resource.data.isLocked == false
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['title', 'category', 'location', 'description', 'candidateSlots', 'updatedAt'])
+            )
+            || (
+              resource.data.status == 'active'
+              && resource.data.aaLocked == false
+              && resource.data.aaEnabled == false
+              && request.resource.data.aaEnabled == true
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['aaEnabled', 'updatedAt'])
+            )
+          );
+        allow delete: if isCircleMember(circleId)
+          && (resource.data.creatorId == request.auth.uid || isCircleAdmin(circleId));
+      }
+
+      match /pollVotes/{voteId} {
+        allow get, list: if isCircleMember(circleId);
+        allow create: if isCircleMember(circleId)
+          && isValidPollVote(request.resource.data)
+          && request.resource.data.circleId == circleId
+          && request.resource.data.memberId == request.auth.uid
+          && voteId == request.resource.data.eventId + '_' + request.auth.uid
+          && eventExists(circleId, request.resource.data.eventId);
+        allow update: if isCircleMember(circleId)
+          && isValidPollVote(request.resource.data)
+          && areImmutableFieldsUnchanged(['circleId', 'eventId', 'memberId'])
+          && resource.data.memberId == request.auth.uid;
+        allow delete: if isCircleMember(circleId)
+          && (resource.data.memberId == request.auth.uid || isCircleAdmin(circleId));
+      }
+
+      match /rsvps/{rsvpId} {
+        allow get, list: if isCircleMember(circleId);
+        allow create: if isCircleMember(circleId)
+          && isValidRsvp(request.resource.data)
+          && request.resource.data.circleId == circleId
+          && request.resource.data.memberId == request.auth.uid
+          && rsvpId == request.resource.data.eventId + '_' + request.resource.data.occurrenceKey + '_' + request.auth.uid
+          && eventExists(circleId, request.resource.data.eventId);
+        allow update: if isCircleMember(circleId)
+          && isValidRsvp(request.resource.data)
+          && areImmutableFieldsUnchanged(['circleId', 'eventId', 'occurrenceKey', 'memberId', 'createdAt'])
+          && resource.data.memberId == request.auth.uid;
+        allow delete: if isCircleMember(circleId)
+          && (resource.data.memberId == request.auth.uid || isCircleAdmin(circleId));
+      }
+
+      match /carpools/{carpoolId} {
+        allow get, list: if isCircleMember(circleId);
+        allow create: if isCircleMember(circleId)
+          && isValidCarpool(request.resource.data)
+          && request.resource.data.circleId == circleId
+          && request.resource.data.driverId == request.auth.uid
+          && request.resource.data.passengers.size() == 0
+          && eventExists(circleId, request.resource.data.eventId);
+        allow update: if isCircleMember(circleId)
+          && isValidCarpool(request.resource.data)
+          && areImmutableFieldsUnchanged(['circleId', 'eventId', 'occurrenceKey', 'driverId', 'passengers', 'createdAt'])
+          && (resource.data.passengers.size() == 0 || request.resource.data.type == resource.data.type)
+          && (resource.data.passengers.size() == 0 || request.resource.data.totalSeats >= resource.data.totalSeats)
+          && resource.data.driverId == request.auth.uid;
+        allow delete: if isCircleMember(circleId)
+          && (resource.data.driverId == request.auth.uid || isCircleAdmin(circleId));
+      }
+
+      match /checklist/{itemId} {
+        allow get, list: if isCircleMember(circleId);
+        allow create: if isCircleMember(circleId)
+          && isValidChecklistItem(request.resource.data)
+          && request.resource.data.circleId == circleId
+          && request.resource.data.createdBy == request.auth.uid
+          && (request.resource.data.ownerMemberId == '' || request.resource.data.ownerMemberId == request.auth.uid)
+          && request.resource.data.isDone == false
+          && eventExists(circleId, request.resource.data.eventId);
+        allow update: if isCircleMember(circleId)
+          && isValidChecklistItem(request.resource.data)
+          && areImmutableFieldsUnchanged(['circleId', 'eventId', 'occurrenceKey', 'createdBy', 'createdAt'])
+          && (request.resource.data.ownerMemberId == '' || request.resource.data.ownerMemberId == resource.data.ownerMemberId || request.resource.data.ownerMemberId in circleData(circleId).memberIds)
+          && (
+            resource.data.createdBy == request.auth.uid
+            || isCircleAdmin(circleId)
+            || (
+              resource.data.get('ownerMemberId', '') == request.auth.uid
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['ownerMemberId', 'isDone', 'updatedAt'])
+              && (request.resource.data.ownerMemberId == '' || request.resource.data.ownerMemberId == request.auth.uid)
+            )
+            || (
+              resource.data.get('ownerMemberId', '') == ''
+              && request.resource.data.ownerMemberId == request.auth.uid
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['ownerMemberId', 'isDone', 'updatedAt'])
+            )
+          );
+        allow delete: if isCircleMember(circleId)
+          && (resource.data.createdBy == request.auth.uid || isCircleAdmin(circleId));
+      }
+
+      match /expenses/{expenseId} {
+        allow get, list: if isCircleMember(circleId);
+        allow write: if false;
+      }
+
+      match /settlements/{settlementId} {
+        allow get, list: if isCircleMember(circleId);
+        allow write: if false;
+      }
+
+      match /comments/{commentId} {
+        allow get, list: if isCircleMember(circleId);
+        allow create: if isCircleMember(circleId)
+          && isValidComment(request.resource.data)
+          && request.resource.data.circleId == circleId
+          && request.resource.data.authorId == request.auth.uid
+          && eventExists(circleId, request.resource.data.eventId);
+        allow update: if isCircleMember(circleId)
+          && isValidComment(request.resource.data)
+          && areImmutableFieldsUnchanged(['circleId', 'eventId', 'occurrenceKey', 'authorId', 'createdAt'])
+          && resource.data.authorId == request.auth.uid;
+        allow delete: if isCircleMember(circleId)
+          && (resource.data.authorId == request.auth.uid || isCircleAdmin(circleId));
+      }
+
+      match /activityLogs/{logId} {
+        allow get, list: if isCircleMember(circleId);
+        allow create: if isCircleMember(circleId)
+          && isValidActivityLog(request.resource.data)
+          && request.resource.data.circleId == circleId
+          && request.resource.data.actorMemberId == request.auth.uid
+          && ((request.resource.data.actionType == 'availability_added' && request.resource.data.eventId == '') || eventExists(circleId, request.resource.data.eventId))
+          && request.resource.data.createdAt == request.time;
+        allow update, delete: if false;
+      }
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

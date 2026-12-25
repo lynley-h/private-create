@@ -1,0 +1,311 @@
+import type {
+  AvailabilityDoc,
+  CarpoolDoc,
+  ChecklistItemDoc,
+  EventDoc,
+  ExpenseDoc,
+  MemberDoc,
+  RsvpDoc,
+} from '../types';
+import { WEEKDAY_LABELS } from '../types';
+import { computeAaSettlement, formatYuan } from './aaSettlement';
+
+export function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+export function toDateKey(d: Date): string {
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+export function parseDateKey(dateStr: string): Date {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  return new Date(y, (m || 1) - 1, d || 1);
+}
+
+export function formatShortDate(dateStr: string): string {
+  if (!dateStr) return '待定';
+  const d = parseDateKey(dateStr.slice(0, 10));
+  return `${d.getMonth() + 1}月${d.getDate()}日(${WEEKDAY_LABELS[d.getDay()]})`;
+}
+
+export function formatEventTimeSummary(event: EventDoc, occurrenceKey?: string): string {
+  if (event.timeMode === 'polling' && !event.selectedSlotId) {
+    return `时间待定 · ${event.candidateSlots.length} 个候选日期投票中`;
+  }
+  if (event.timeMode === 'recurring') {
+    const freqLabel = event.recurrenceFreq === 'biweekly' ? '每两周' : '每周';
+    const base = `${freqLabel}${WEEKDAY_LABELS[event.recurrenceWeekday] ?? '周五'} ${event.recurrenceTime || '20:00'}`;
+    if (occurrenceKey && occurrenceKey !== 'once') {
+      return `${formatShortDate(occurrenceKey)} ${event.recurrenceTime || '20:00'}（${base}）`;
+    }
+    return base;
+  }
+  if (event.startAt) {
+    const startPart = event.startAt.slice(0, 10);
+    const startTime = event.startAt.slice(11, 16) || '';
+    const endPart = event.endAt ? event.endAt.slice(0, 10) : '';
+    const endTime = event.endAt ? event.endAt.slice(11, 16) : '';
+    if (endPart && endPart !== startPart) {
+      return `${formatShortDate(startPart)} ${startTime} ~ ${formatShortDate(endPart)} ${endTime}`;
+    }
+    return `${formatShortDate(startPart)} ${startTime}${endTime ? ` - ${endTime}` : ''}`;
+  }
+  return '时间待定';
+}
+
+export function getUpcomingOccurrences(event: EventDoc, count = 4): string[] {
+  if (event.timeMode !== 'recurring') return ['once'];
+  const base = event.startAt ? parseDateKey(event.startAt.slice(0, 10)) : new Date();
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+
+  let cursor = new Date(base.getTime());
+  cursor.setHours(0, 0, 0, 0);
+
+  const stepDays = event.recurrenceFreq === 'biweekly' ? 14 : 7;
+  // Advance cursor to the next occurrence on or after today
+  while (cursor.getTime() < today.getTime()) {
+    cursor.setDate(cursor.getDate() + stepDays);
+  }
+  // Align weekday for weekly
+  if (event.recurrenceFreq === 'weekly') {
+    const diff = (event.recurrenceWeekday - cursor.getDay() + 7) % 7;
+    cursor.setDate(cursor.getDate() + diff);
+  }
+
+  const out: string[] = [];
+  for (let i = 0; i < count; i += 1) {
+    out.push(toDateKey(cursor));
+    cursor = new Date(cursor.getTime());
+    cursor.setDate(cursor.getDate() + stepDays);
+  }
+  return out;
+}
+
+export function doesAvailabilityMatchDate(avail: AvailabilityDoc, dateKey: string): boolean {
+  if (dateKey < avail.startDate || dateKey > avail.endDate) return false;
+  if (avail.kind === 'single') return true;
+  const weekday = parseDateKey(dateKey).getDay();
+  return Array.isArray(avail.weekdays) && avail.weekdays.includes(weekday);
+}
+
+function escapeIcsText(val: string): string {
+  return (val || '')
+    .replace(/\\/g, '\\\\')
+    .replace(/;/g, '\\;')
+    .replace(/,/g, '\\,')
+    .replace(/\r?\n/g, '\\n');
+}
+
+function toIcsLocalTimestamp(dateStr: string, timeStr: string): string {
+  const cleanDate = dateStr.replace(/-/g, '');
+  const cleanTime = (timeStr || '18:00').replace(/:/g, '').slice(0, 4).padEnd(4, '0');
+  return `${cleanDate}T${cleanTime}00`;
+}
+
+function addMinutesToLocalDate(dateStr: string, timeStr: string, mins: number): { date: string; time: string } {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const [hh, mm] = (timeStr || '18:00').split(':').map(Number);
+  const dt = new Date(y, (m || 1) - 1, d || 1, hh || 0, mm || 0);
+  dt.setMinutes(dt.getMinutes() + mins);
+  return {
+    date: toDateKey(dt),
+    time: `${pad2(dt.getHours())}:${pad2(dt.getMinutes())}`,
+  };
+}
+
+export function buildIcsContent(event: EventDoc, shareUrl: string): string | null {
+  let startDate = '';
+  let startTime = '18:00';
+  let endDate = '';
+  let endTime = '21:00';
+
+  if (event.timeMode === 'polling' && event.selectedSlotId) {
+    const slot = event.candidateSlots.find((s) => s.id === event.selectedSlotId);
+    if (!slot) return null;
+    startDate = slot.date;
+    startTime = slot.startTime || '10:00';
+    endDate = slot.date;
+    endTime = slot.endTime || '20:00';
+  } else if (event.timeMode === 'recurring') {
+    const firstKey = getUpcomingOccurrences(event, 1)[0];
+    startDate = firstKey;
+    startTime = event.recurrenceTime || '20:00';
+    const end = addMinutesToLocalDate(startDate, startTime, event.recurrenceDurationMins || 180);
+    endDate = end.date;
+    endTime = end.time;
+  } else if (event.startAt) {
+    startDate = event.startAt.slice(0, 10);
+    startTime = event.startAt.slice(11, 16) || '18:00';
+    if (event.endAt) {
+      endDate = event.endAt.slice(0, 10);
+      endTime = event.endAt.slice(11, 16) || '21:00';
+    } else {
+      const end = addMinutesToLocalDate(startDate, startTime, 180);
+      endDate = end.date;
+      endTime = end.time;
+    }
+  } else {
+    return null;
+  }
+
+  const lines = [
+    'BEGIN:VCALENDAR',
+    'VERSION:2.0',
+    'PRODID:-//GatherBoard//LilyYouju//CN',
+    'CALSCALE:GREGORIAN',
+    'METHOD:PUBLISH',
+    'BEGIN:VEVENT',
+    `UID:${event.id}@gatherboard`,
+    `DTSTAMP:${toIcsLocalTimestamp(toDateKey(new Date()), '00:00')}Z`,
+    `DTSTART:${toIcsLocalTimestamp(startDate, startTime)}`,
+    `DTEND:${toIcsLocalTimestamp(endDate, endTime)}`,
+    `SUMMARY:${escapeIcsText(event.title)}`,
+  ];
+
+  if (event.location) lines.push(`LOCATION:${escapeIcsText(event.location)}`);
+  const desc = [event.description, `活动链接：${shareUrl}`].filter(Boolean).join('\n');
+  lines.push(`DESCRIPTION:${escapeIcsText(desc)}`);
+
+  if (event.timeMode === 'recurring' && event.recurrenceFreq !== 'none') {
+    const interval = event.recurrenceFreq === 'biweekly' ? ';INTERVAL=2' : '';
+    const bydayMap = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
+    lines.push(`RRULE:FREQ=WEEKLY${interval};BYDAY=${bydayMap[event.recurrenceWeekday] ?? 'FR'}`);
+  }
+
+  lines.push('END:VEVENT', 'END:VCALENDAR');
+  return lines.join('\r\n');
+}
+
+export function downloadIcsFile(event: EventDoc, shareUrl: string): boolean {
+  const content = buildIcsContent(event, shareUrl);
+  if (!content) return false;
+  const blob = new Blob([content], { type: 'text/calendar;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${event.title.replace(/[^\u4e00-\u9fa5a-zA-Z0-9_-]/g, '_') || 'event'}.ics`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+  return true;
+}
+
+function getMemberName(membersById: Record<string, MemberDoc>, uid: string): string {
+  return membersById[uid]?.nickname || '朋友';
+}
+
+function formatRsvpLine(r: RsvpDoc, membersById: Record<string, MemberDoc>): string {
+  const base = getMemberName(membersById, r.memberId);
+  const plus = r.plusOnes > 0 ? `(+${r.plusOnes})` : '';
+  const tags: string[] = [];
+  if (r.arrivalMode === 'late' || r.arrivalMode === 'both') {
+    tags.push(r.lateTime ? `约${r.lateTime}到` : '晚到');
+  }
+  if (r.arrivalMode === 'early_leave' || r.arrivalMode === 'both') {
+    tags.push(r.leaveTime ? `约${r.leaveTime}走` : '早走');
+  }
+  const tagText = tags.length ? `（${tags.join(' / ')}）` : '';
+  return `${base}${plus}${tagText}`;
+}
+
+export function buildWechatSummary(params: {
+  mode: 'full' | 'ping' | 'aa';
+  event: EventDoc;
+  occurrenceKey: string;
+  membersById: Record<string, MemberDoc>;
+  rsvps: RsvpDoc[];
+  carpools: CarpoolDoc[];
+  checklist: ChecklistItemDoc[];
+  expenses: ExpenseDoc[];
+  shareUrl: string;
+}): string {
+  const { mode, event, occurrenceKey, membersById, rsvps, carpools, checklist, expenses, shareUrl } = params;
+  const timeText = formatEventTimeSummary(event, occurrenceKey);
+  const lockText = event.isLocked ? '（已锁定时间）' : '';
+
+  const going = rsvps.filter((r) => r.response === 'going');
+  const maybe = rsvps.filter((r) => r.response === 'maybe');
+  const goingCount = going.reduce((sum, r) => sum + 1 + (r.plusOnes || 0), 0);
+
+  if (mode === 'aa') {
+    const settlement = computeAaSettlement(expenses);
+    const lines = [
+      `【${event.title}】AA 账单结算清单${event.aaLocked ? '（已锁定）' : ''}`,
+      `时间：${timeText}`,
+      `总支出：${formatYuan(settlement.totalCents)}（共 ${expenses.length} 笔）`,
+      '',
+      '支出明细：',
+      ...expenses.map((e) => `- ${e.title}：${formatYuan(e.amountCents)}（${getMemberName(membersById, e.payerMemberId)}垫付）`),
+      '',
+      '建议转账方案（最少转账次数）：',
+      ...(settlement.transfers.length > 0
+        ? settlement.transfers.map(
+            (t) =>
+              `- ${getMemberName(membersById, t.fromMemberId)} → ${getMemberName(membersById, t.toMemberId)}：${formatYuan(t.amountCents)}`
+          )
+        : ['- 当前收支已结清，无需转账']),
+      '',
+      `查看与确认结清：${shareUrl}`,
+    ];
+    return lines.join('\n');
+  }
+
+  if (mode === 'ping') {
+    const unclaimed = checklist.filter((c) => !c.ownerMemberId);
+    const openOffers = carpools.filter((c) => c.type === 'offer');
+    const lines = [
+      `📣 大家看过来！【${event.title}】${lockText}`,
+      `时间：${timeText}`,
+      event.location ? `地点：${event.location}` : '',
+      `目前 ${goingCount} 人参加 / ${maybe.length} 人待定` +
+        (unclaimed.length > 0 ? `，还有 ${unclaimed.length} 项物资待认领` : '') +
+        (openOffers.length > 0 ? `，有 ${openOffers.length} 辆顺路车` : ''),
+      `点这里快速报名/占座/认领：${shareUrl}`,
+    ].filter(Boolean);
+    return lines.join('\n');
+  }
+
+  const fullList = going.filter((r) => r.arrivalMode === 'full');
+  const lateOrEarly = going.filter((r) => r.arrivalMode !== 'full');
+  const unclaimed = checklist.filter((c) => !c.ownerMemberId);
+  const claimed = checklist.filter((c) => c.ownerMemberId);
+
+  const carpoolLines = carpools.map((c) => {
+    const driver = getMemberName(membersById, c.driverId);
+    if (c.type === 'offer') {
+      const used = c.passengers.reduce((s, p) => s + (p.seats || 1), 0);
+      const left = Math.max(0, c.totalSeats - used);
+      return `- ${driver}的车（${c.departTime || '出发时间待定'} · ${c.routeInfo}）：余 ${left}/${c.totalSeats} 位`;
+    }
+    const helper = c.passengers[0] ? `已由 ${getMemberName(membersById, c.passengers[0].memberId)} 认领` : '等待车主认领';
+    return `- 求捎带：${driver}（${c.routeInfo}，${helper}）`;
+  });
+
+  const lines = [
+    `【${event.title}】进度同步${lockText}`,
+    `时间：${timeText}`,
+    `地点：${event.location || '待定'}`,
+    '',
+    `报名统计（共 ${goingCount} 人参加，${maybe.length} 人待定）：`,
+    fullList.length > 0 ? `- 全程：${fullList.map((r) => formatRsvpLine(r, membersById)).join('、')}` : '',
+    lateOrEarly.length > 0 ? `- 错峰：${lateOrEarly.map((r) => formatRsvpLine(r, membersById)).join('、')}` : '',
+    maybe.length > 0 ? `- 待定：${maybe.map((r) => formatRsvpLine(r, membersById)).join('、')}` : '',
+    going.length === 0 && maybe.length === 0 ? '- 还没有人报名，快来抢沙发' : '',
+    '',
+    '顺路拼车：',
+    ...(carpoolLines.length > 0 ? carpoolLines : ['- 暂无拼车信息，欢迎车主发车位']),
+    '',
+    `物资进度（${unclaimed.length} 项待认领）：`,
+    unclaimed.length > 0 ? `- 待认领：${unclaimed.map((i) => i.title).join('、')}` : '- 物资已全部认领完毕 🎉',
+    claimed.length > 0
+      ? `- 已认领：${claimed.map((i) => `${i.title}(${getMemberName(membersById, i.ownerMemberId)}${i.isDone ? '✓' : ''})`).join('、')}`
+      : '',
+    '',
+    `点此直接报名 / 占车位 / 认领物资：`,
+    shareUrl,
+  ];
+  return lines.filter((l, idx) => l !== '' || lines[idx - 1] !== '').join('\n');
+}
