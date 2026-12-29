@@ -12,10 +12,15 @@ import {
   CheckCircle2,
 } from 'lucide-react';
 import {
+  EmailAuthProvider,
   GoogleAuthProvider,
+  createUserWithEmailAndPassword,
   onAuthStateChanged,
+  signInAnonymously,
+  signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
+  updateProfile,
   type User,
 } from 'firebase/auth';
 import {
@@ -52,14 +57,26 @@ import { EventDetailDrawer } from './components/EventDetailDrawer';
 import { CreateEditEventModal } from './components/CreateEditEventModal';
 import { CircleAdminModal } from './components/CircleAdminModal';
 import { apiRequest } from './utils/api';
+import {
+  extractInviteCode,
+  fetchInvitePreview,
+  mapAuthError,
+  normalizeAccountToEmail,
+  type AuthActionResult,
+} from './utils/authHelpers';
 
 const ACTIVE_CIRCLE_STORAGE_KEY = 'gatherboard_active_circle_id';
 
 export default function App() {
   const [user, setUser] = useState<User | null>(null);
+  const [, setAuthVersion] = useState(0);
   const [authReady, setAuthReady] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
+  const [joiningCircle, setJoiningCircle] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const manualAuthFlowRef = useRef(false);
+  const [dismissedAnonBanner, setDismissedAnonBanner] = useState(false);
+  const [showAnonLogoutConfirm, setShowAnonLogoutConfirm] = useState(false);
   const [isEmbedded] = useState(() => {
     try {
       return window.self !== window.top;
@@ -70,7 +87,9 @@ export default function App() {
 
   // URL deep-link params
   const urlParams = useMemo(() => new URLSearchParams(window.location.search), []);
-  const pendingJoinCode = urlParams.get('join')?.toUpperCase() || null;
+  const [pendingJoinCode, setPendingJoinCode] = useState<string | null>(
+    () => urlParams.get('join')?.trim().toUpperCase() || null
+  );
   const deepCircleId = urlParams.get('circle') || null;
   const deepEventId = urlParams.get('event') || null;
 
@@ -169,17 +188,20 @@ export default function App() {
     };
   }, []);
 
-  // Auto-join from ?join=CODE after sign-in
+  // Auto-join from ?join=CODE after sign-in (only for already-signed-in / Google fallback users)
   useEffect(() => {
-    if (!user || !pendingJoinCode || autoJoinHandled) return;
+    if (!user || !pendingJoinCode || autoJoinHandled || manualAuthFlowRef.current) return;
     setAutoJoinHandled(true);
+    const extracted = extractInviteCode(pendingJoinCode);
+    if (!extracted) return;
     apiRequest<{ circleId: string }>('/api/circles/join', {
       method: 'POST',
-      body: JSON.stringify({ inviteCode: pendingJoinCode }),
+      body: JSON.stringify({ inviteCode: extracted }),
     })
       .then((res) => {
         setActiveCircleId(res.circleId);
         localStorage.setItem(ACTIVE_CIRCLE_STORAGE_KEY, res.circleId);
+        setPendingJoinCode(null);
         notify('已通过邀请链接加入圈子！');
         const cleaned = new URL(window.location.href);
         cleaned.searchParams.delete('join');
@@ -291,7 +313,247 @@ export default function App() {
     [events, selectedEventId]
   );
 
-  const handleSignIn = async () => {
+  const clearJoinParam = () => {
+    setPendingJoinCode(null);
+    const cleaned = new URL(window.location.href);
+    if (cleaned.searchParams.has('join')) {
+      cleaned.searchParams.delete('join');
+      window.history.replaceState({}, '', cleaned.toString());
+    }
+  };
+
+  const handleJoinWithNewAccount = async (params: {
+    inviteCode: string;
+    nickname: string;
+    avatarEmoji: string;
+    avatarColor: string;
+    bindAccount?: { handle: string; password: string };
+  }): Promise<AuthActionResult> => {
+    const cleanCode = extractInviteCode(params.inviteCode);
+    const cleanNick = params.nickname.trim().slice(0, 30);
+    if (!cleanCode || cleanCode.length < 6) {
+      return { ok: false, error: '邀请口令无效，请核对后再试。' };
+    }
+    if (!cleanNick) {
+      return { ok: false, error: '请先填写你的圈内昵称。' };
+    }
+
+    let normalizedEmail: string | undefined;
+    if (params.bindAccount) {
+      const normalized = normalizeAccountToEmail(params.bindAccount.handle);
+      if (normalized.error || !normalized.email) {
+        return { ok: false, error: normalized.error || '登录账号格式无效。' };
+      }
+      if (params.bindAccount.password.length < 6) {
+        return { ok: false, error: '登录密码至少需要 6 位字符。' };
+      }
+      normalizedEmail = normalized.email;
+    }
+
+    // Pre-validate invite code BEFORE creating Firebase Auth user to avoid orphan accounts
+    const preview = await fetchInvitePreview(cleanCode);
+    if (!preview.valid) {
+      return { ok: false, error: preview.error || '邀请口令无效或已停用。' };
+    }
+
+    manualAuthFlowRef.current = true;
+    setSigningIn(true);
+    setJoiningCircle(true);
+    setAuthError(null);
+    let authed = false;
+    try {
+      const cred = params.bindAccount && normalizedEmail
+        ? await createUserWithEmailAndPassword(auth, normalizedEmail, params.bindAccount.password)
+        : await signInAnonymously(auth);
+      authed = true;
+      await updateProfile(cred.user, { displayName: cleanNick }).catch(() => {});
+
+      const res = await apiRequest<{ circleId: string }>('/api/circles/join', {
+        method: 'POST',
+        body: JSON.stringify({
+          inviteCode: preview.inviteCode || cleanCode,
+          nickname: cleanNick,
+          avatarEmoji: params.avatarEmoji,
+          avatarColor: params.avatarColor,
+        }),
+      });
+      setAutoJoinHandled(true);
+      setActiveCircleId(res.circleId);
+      localStorage.setItem(ACTIVE_CIRCLE_STORAGE_KEY, res.circleId);
+      setDismissedAnonBanner(false);
+      clearJoinParam();
+      notify(`欢迎 ${cleanNick}！已成功加入「${preview.circleName || '圈子'}」`);
+      return { ok: true };
+    } catch (err) {
+      const mapped = mapAuthError(err, params.bindAccount ? 'password' : 'anonymous');
+      if (authed) {
+        setCircleModalMode('join');
+        notify(mapped.message, true);
+      }
+      return {
+        ok: false,
+        error: mapped.message,
+        shouldExpandCreds: mapped.shouldExpandCreds,
+      };
+    } finally {
+      manualAuthFlowRef.current = false;
+      setSigningIn(false);
+      setJoiningCircle(false);
+    }
+  };
+
+  const handleLoginAndJoin = async (params: {
+    inviteCode: string;
+    handle: string;
+    password: string;
+  }): Promise<AuthActionResult> => {
+    const cleanCode = extractInviteCode(params.inviteCode);
+    if (!cleanCode || cleanCode.length < 6) {
+      return { ok: false, error: '邀请口令无效，请核对后再试。' };
+    }
+    const normalized = normalizeAccountToEmail(params.handle);
+    if (normalized.error || !normalized.email) {
+      return { ok: false, error: normalized.error || '登录账号格式无效。' };
+    }
+    if (params.password.length < 6) {
+      return { ok: false, error: '登录密码至少需要 6 位字符。' };
+    }
+
+    const preview = await fetchInvitePreview(cleanCode);
+    if (!preview.valid) {
+      return { ok: false, error: preview.error || '邀请口令无效或已停用。' };
+    }
+
+    manualAuthFlowRef.current = true;
+    setSigningIn(true);
+    setJoiningCircle(true);
+    setAuthError(null);
+    let authed = false;
+    try {
+      await signInWithEmailAndPassword(auth, normalized.email, params.password);
+      authed = true;
+      const res = await apiRequest<{ circleId: string }>('/api/circles/join', {
+        method: 'POST',
+        body: JSON.stringify({ inviteCode: preview.inviteCode || cleanCode }),
+      });
+      setAutoJoinHandled(true);
+      setActiveCircleId(res.circleId);
+      localStorage.setItem(ACTIVE_CIRCLE_STORAGE_KEY, res.circleId);
+      clearJoinParam();
+      notify(`登录成功，已进入「${preview.circleName || '圈子'}」`);
+      return { ok: true };
+    } catch (err) {
+      const mapped = mapAuthError(err, 'password');
+      if (authed) {
+        setCircleModalMode('join');
+        notify(mapped.message, true);
+      }
+      return { ok: false, error: mapped.message };
+    } finally {
+      manualAuthFlowRef.current = false;
+      setSigningIn(false);
+      setJoiningCircle(false);
+    }
+  };
+
+  const handleDailyLogin = async (params: {
+    handle: string;
+    password: string;
+  }): Promise<AuthActionResult> => {
+    const normalized = normalizeAccountToEmail(params.handle);
+    if (normalized.error || !normalized.email) {
+      return { ok: false, error: normalized.error || '登录账号格式无效。' };
+    }
+    if (params.password.length < 6) {
+      return { ok: false, error: '登录密码至少需要 6 位字符。' };
+    }
+    setSigningIn(true);
+    setAuthError(null);
+    try {
+      await signInWithEmailAndPassword(auth, normalized.email, params.password);
+      return { ok: true };
+    } catch (err) {
+      const mapped = mapAuthError(err, 'password');
+      return { ok: false, error: mapped.message };
+    } finally {
+      setSigningIn(false);
+    }
+  };
+
+  const handleDailyRegisterAndCreate = async (params: {
+    circleName: string;
+    nickname: string;
+    avatarEmoji: string;
+    avatarColor: string;
+    seedDemo: boolean;
+    bindAccount?: { handle: string; password: string };
+  }): Promise<AuthActionResult> => {
+    const cleanCircleName = params.circleName.trim().slice(0, 60);
+    const cleanNick = params.nickname.trim().slice(0, 30);
+    if (!cleanCircleName) {
+      return { ok: false, error: '请填写新圈子名称。' };
+    }
+    if (!cleanNick) {
+      return { ok: false, error: '请填写你的昵称。' };
+    }
+
+    let normalizedEmail: string | undefined;
+    if (params.bindAccount) {
+      const normalized = normalizeAccountToEmail(params.bindAccount.handle);
+      if (normalized.error || !normalized.email) {
+        return { ok: false, error: normalized.error || '登录账号格式无效。' };
+      }
+      if (params.bindAccount.password.length < 6) {
+        return { ok: false, error: '登录密码至少需要 6 位字符。' };
+      }
+      normalizedEmail = normalized.email;
+    }
+
+    manualAuthFlowRef.current = true;
+    setSigningIn(true);
+    setJoiningCircle(true);
+    setAuthError(null);
+    let authed = false;
+    try {
+      const cred = params.bindAccount && normalizedEmail
+        ? await createUserWithEmailAndPassword(auth, normalizedEmail, params.bindAccount.password)
+        : await signInAnonymously(auth);
+      authed = true;
+      await updateProfile(cred.user, { displayName: cleanNick }).catch(() => {});
+
+      const res = await apiRequest<{ circleId: string }>('/api/circles', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: cleanCircleName,
+          seedDemo: params.seedDemo,
+          nickname: cleanNick,
+          avatarEmoji: params.avatarEmoji,
+          avatarColor: params.avatarColor,
+        }),
+      });
+      setActiveCircleId(res.circleId);
+      localStorage.setItem(ACTIVE_CIRCLE_STORAGE_KEY, res.circleId);
+      setDismissedAnonBanner(false);
+      notify('圈子创建成功！快去邀请朋友吧');
+      return { ok: true };
+    } catch (err) {
+      const mapped = mapAuthError(err, params.bindAccount ? 'password' : 'anonymous');
+      if (authed) {
+        notify(mapped.message, true);
+      }
+      return {
+        ok: false,
+        error: mapped.message,
+        shouldExpandCreds: mapped.shouldExpandCreds,
+      };
+    } finally {
+      manualAuthFlowRef.current = false;
+      setSigningIn(false);
+      setJoiningCircle(false);
+    }
+  };
+
+  const handleGoogleSignIn = async () => {
     if (window.location.hostname === '127.0.0.1') {
       const next = new URL(window.location.href);
       next.hostname = 'localhost';
@@ -302,27 +564,28 @@ export default function App() {
     setAuthError(null);
     try {
       await signInWithPopup(auth, new GoogleAuthProvider());
-    } catch (err: any) {
-      const code = err?.code || '';
-      if (
-        code === 'auth/popup-blocked' ||
-        code === 'auth/popup-closed-by-user' ||
-        code === 'auth/cancelled-popup-request' ||
-        code === 'auth/unauthorized-domain'
-      ) {
-        setAuthError('当前窗口拦截了登录弹窗或域名尚在生效中，请点击右侧在新窗口打开重试。');
-      } else {
-        setAuthError('登录失败，请稍后重试。');
-      }
+    } catch (err) {
+      const mapped = mapAuthError(err, 'google');
+      setAuthError(mapped.message);
     } finally {
       setSigningIn(false);
     }
   };
 
-  const handleSignOut = async () => {
+  const performSignOut = async () => {
     await signOut(auth);
     setSelectedEventId(null);
     setCircleModalMode(null);
+    setDismissedAnonBanner(false);
+    setShowAnonLogoutConfirm(false);
+  };
+
+  const requestSignOut = () => {
+    if (user?.isAnonymous) {
+      setShowAnonLogoutConfirm(true);
+      return;
+    }
+    performSignOut();
   };
 
   const handleSelectCircle = (cid: string) => {
@@ -352,25 +615,31 @@ export default function App() {
   );
 
   // Loading state
-  if (!authReady) {
+  if (!authReady || joiningCircle) {
     return (
       <div className="min-h-screen paper-grid flex items-center justify-center">
         <div className="text-center space-y-2">
           <div className="text-3xl animate-bounce">🎉</div>
-          <div className="text-xs text-[#8E8273]">正在翻开好友组局手账...</div>
+          <div className="text-xs text-[#8E8273]">
+            {joiningCircle ? '正在为你准备圈子看板...' : '正在翻开好友组局手账...'}
+          </div>
         </div>
       </div>
     );
   }
 
-  // Signed-out zero-login-wall interactive preview
+  // Signed-out non-Google invite & login experience
   if (!user) {
     return (
       <LandingPreview
-        onSignIn={handleSignIn}
+        pendingInviteCode={pendingJoinCode}
+        onJoinWithNewAccount={handleJoinWithNewAccount}
+        onLoginAndJoin={handleLoginAndJoin}
+        onDailyLogin={handleDailyLogin}
+        onDailyRegisterAndCreate={handleDailyRegisterAndCreate}
+        onGoogleSignIn={handleGoogleSignIn}
         signingIn={signingIn}
         authError={authError}
-        pendingInviteCode={pendingJoinCode}
         isEmbedded={isEmbedded}
       />
     );
@@ -387,7 +656,7 @@ export default function App() {
           </div>
           <button
             type="button"
-            onClick={handleSignOut}
+            onClick={requestSignOut}
             className="inline-flex items-center gap-1 text-xs text-[#7D7162] hover:text-[#2D2A26] cursor-pointer"
           >
             <LogOut className="w-3.5 h-3.5" /> 退出登录
@@ -427,10 +696,23 @@ export default function App() {
             activeCircle={null}
             members={[]}
             currentUid={user.uid}
+            user={user}
+            onAuthUpdated={() => setAuthVersion((v) => v + 1)}
             onClose={() => setCircleModalMode(null)}
             onSelectCircle={handleSelectCircle}
             onNotify={notify}
             initialInviteCode={pendingJoinCode || ''}
+          />
+        )}
+        {showAnonLogoutConfirm && (
+          <AnonLogoutModal
+            onCancel={() => setShowAnonLogoutConfirm(false)}
+            onBind={() => {
+              setShowAnonLogoutConfirm(false);
+              performSignOut();
+            }}
+            onConfirmLogout={performSignOut}
+            canBind={false}
           />
         )}
         {toast && <ToastBanner toast={toast} />}
@@ -482,12 +764,17 @@ export default function App() {
                 {myMember?.avatarEmoji || '🙂'}
               </span>
               <span className="text-xs font-semibold text-[#2D2A26] hidden sm:inline max-w-[90px] truncate">
-                {myMember?.nickname || '我'}
+                {myMember?.nickname || user.displayName || '我'}
               </span>
+              {user.isAnonymous && (
+                <span className="text-xs px-1.5 py-0.5 rounded-full bg-[#FFF4EC] text-[#B85020] font-semibold">
+                  设密码
+                </span>
+              )}
             </button>
             <button
               type="button"
-              onClick={handleSignOut}
+              onClick={requestSignOut}
               aria-label="退出登录"
               className="p-2 rounded-full text-[#8E8273] hover:text-[#2D2A26] hover:bg-[#EFEAE0] cursor-pointer"
             >
@@ -523,7 +810,31 @@ export default function App() {
 
       {/* Main Responsive Dual-Column Workspace */}
       {activeCircle && (
-        <main className="max-w-7xl mx-auto px-4 sm:px-6 pt-5 lg:pt-6">
+        <main className="max-w-7xl mx-auto px-4 sm:px-6 pt-5 lg:pt-6 space-y-4">
+          {user.isAnonymous && !dismissedAnonBanner && (
+            <div className="rounded-2xl bg-[#FFF4EC] border border-[#F8CDB0] px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="text-xs text-[#8F3E1E] leading-relaxed">
+                当前使用<strong>免密本机账号</strong>。如果想换手机或电脑也登录「{activeCircle.name}」，可随时绑定登录账号和密码（保留全部记录）。
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setCircleModalMode('profile')}
+                  className="px-3.5 py-1.5 rounded-xl bg-[#FF7340] text-white text-xs font-bold hover:bg-[#EB612E] cursor-pointer"
+                >
+                  设置登录账号密码
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDismissedAnonBanner(true)}
+                  className="px-2.5 py-1.5 rounded-xl text-xs text-[#8F3E1E] hover:bg-[#FDE6D6] cursor-pointer"
+                >
+                  暂不提醒
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="grid lg:grid-cols-12 gap-6 items-start">
             {/* Left Calendar (40% / 5 cols on desktop; tab-switched on mobile) */}
             <section
@@ -726,6 +1037,8 @@ export default function App() {
           activeCircle={activeCircle}
           members={members}
           currentUid={user.uid}
+          user={user}
+          onAuthUpdated={() => setAuthVersion((v) => v + 1)}
           onClose={() => setCircleModalMode(null)}
           onSelectCircle={handleSelectCircle}
           onNotify={notify}
@@ -733,7 +1046,84 @@ export default function App() {
         />
       )}
 
+      {showAnonLogoutConfirm && (
+        <AnonLogoutModal
+          onCancel={() => setShowAnonLogoutConfirm(false)}
+          onBind={() => {
+            setShowAnonLogoutConfirm(false);
+            setCircleModalMode('profile');
+          }}
+          onConfirmLogout={performSignOut}
+          canBind={Boolean(activeCircle)}
+        />
+      )}
+
       {toast && <ToastBanner toast={toast} />}
+    </div>
+  );
+}
+
+function AnonLogoutModal({
+  onCancel,
+  onBind,
+  onConfirmLogout,
+  canBind,
+}: {
+  onCancel: () => void;
+  onBind: () => void;
+  onConfirmLogout: () => void;
+  canBind: boolean;
+}) {
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/45 backdrop-blur-[2px] flex items-center justify-center p-4"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onCancel();
+      }}
+    >
+      <div className="bg-white w-full max-w-sm rounded-3xl p-5 shadow-2xl border border-[#EFE9DF] space-y-4">
+        <div className="space-y-1.5">
+          <h3 className="font-bold text-base text-[#2D2A26]">退出前提醒</h3>
+          <p className="text-xs text-[#6B6155] leading-relaxed">
+            你当前使用的是<strong>免密本机账号</strong>，尚未绑定登录账号和密码。直接退出后，下次将无法重新找回当前身份和圈内记录。
+          </p>
+        </div>
+        <div className="space-y-2">
+          {canBind ? (
+            <button
+              type="button"
+              onClick={onBind}
+              className="w-full py-2.5 rounded-2xl bg-[#FF7340] text-white text-sm font-bold hover:bg-[#EB612E] cursor-pointer"
+            >
+              去绑定账号密码
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={onCancel}
+              className="w-full py-2.5 rounded-2xl bg-[#FF7340] text-white text-sm font-bold hover:bg-[#EB612E] cursor-pointer"
+            >
+              继续留在这里
+            </button>
+          )}
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={onCancel}
+              className="py-2 rounded-xl bg-[#F5F1E9] text-[#3F3A33] text-xs font-semibold cursor-pointer"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              onClick={onConfirmLogout}
+              className="py-2 rounded-xl bg-white border border-[#FECACA] text-[#B91C1C] text-xs font-semibold hover:bg-[#FEF2F2] cursor-pointer"
+            >
+              仍要退出登录
+            </button>
+          </div>
+        </div>
+      </div>
     </div>
   );
 }

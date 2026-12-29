@@ -25,7 +25,36 @@ const db = getFirestore(adminApp, firebaseConfig.firestoreDatabaseId);
 
 const app = express();
 app.disable('x-powered-by');
+app.set('trust proxy', 1);
 app.use(express.json({ limit: '100kb' }));
+
+const invitePreviewHits = new Map();
+const INVITE_PREVIEW_WINDOW_MS = 60_000;
+const INVITE_PREVIEW_MAX_HITS = 30;
+
+function checkInvitePreviewRateLimit(ip) {
+  const key = String(ip || 'unknown');
+  const now = Date.now();
+  if (invitePreviewHits.size > 1000) {
+    for (const [k, stamps] of invitePreviewHits.entries()) {
+      const fresh = stamps.filter((t) => now - t < INVITE_PREVIEW_WINDOW_MS);
+      if (fresh.length === 0) {
+        invitePreviewHits.delete(k);
+      } else {
+        invitePreviewHits.set(k, fresh);
+      }
+    }
+  }
+  const existing = invitePreviewHits.get(key) || [];
+  const fresh = existing.filter((t) => now - t < INVITE_PREVIEW_WINDOW_MS);
+  if (fresh.length >= INVITE_PREVIEW_MAX_HITS) {
+    invitePreviewHits.set(key, fresh);
+    return false;
+  }
+  fresh.push(now);
+  invitePreviewHits.set(key, fresh);
+  return true;
+}
 
 const INVITE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const AVATAR_COLORS = ['#FF8A65', '#4DB6AC', '#64B5F6', '#9575CD', '#F06292', '#FFB74D', '#81C784', '#A1887F'];
@@ -357,6 +386,47 @@ async function seedDemoData(circleId, ownerUid, ownerNickname) {
 
   await batch.commit();
 }
+
+// GET /api/invites/:code — Rate-limited, non-PII invite preview for pre-login onboarding
+app.get('/api/invites/:code', async (req, res) => {
+  try {
+    if (!checkInvitePreviewRateLimit(req.ip)) {
+      return res.status(429).json({ valid: false, error: '查询过于频繁，请稍后再试' });
+    }
+    const rawCode = cleanStr(req.params.code, 24).toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (rawCode.length < 6 || rawCode.length > 16) {
+      return res.status(400).json({ valid: false, error: '邀请口令格式无效' });
+    }
+
+    const inviteSnap = await db.collection('circleInvites').doc(rawCode).get();
+    if (!inviteSnap.exists) {
+      return res.status(404).json({ valid: false, error: '邀请口令不存在或已失效，请向圈主确认' });
+    }
+    const invite = inviteSnap.data();
+    if (!invite.enabled) {
+      return res.status(403).json({ valid: false, error: '该邀请口令已被圈主停用' });
+    }
+
+    const circleSnap = await db.collection('circles').doc(invite.circleId).get();
+    if (!circleSnap.exists) {
+      return res.status(404).json({ valid: false, error: '对应圈子不存在' });
+    }
+    const circle = circleSnap.data();
+    if (!circle.inviteEnabled || circle.inviteCode !== rawCode) {
+      return res.status(403).json({ valid: false, error: '该邀请口令已失效或停用' });
+    }
+
+    return res.json({
+      valid: true,
+      inviteCode: rawCode,
+      circleName: circle.name,
+      memberCount: Array.isArray(circle.memberIds) ? circle.memberIds.length : 0,
+    });
+  } catch (err) {
+    console.error('Invite preview error:', err);
+    return res.status(500).json({ valid: false, error: '查询邀请口令失败，请稍后重试' });
+  }
+});
 
 // POST /api/circles — create a new circle
 app.post('/api/circles', requireAuth, async (req, res) => {

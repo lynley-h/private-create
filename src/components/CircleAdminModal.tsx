@@ -4,21 +4,28 @@ import {
   Copy,
   Crown,
   KeyRound,
+  Lock,
   Plus,
   RefreshCw,
   Shield,
-  Trash2,
+  ShieldCheck,
   UserMinus,
   Users,
   X,
 } from 'lucide-react';
+import { EmailAuthProvider, linkWithCredential, updateProfile, type User } from 'firebase/auth';
 import { doc, Timestamp, updateDoc } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import type { CircleDoc, MemberDoc } from '../types';
 import { apiRequest } from '../utils/api';
-
-const EMOJI_CHOICES = ['🎉', '🎮', '⛷️', '🍕', '🍻', '🏕️', '🎲', '🎧', '🌟', '🐱', '🦊', '🐼'];
-const COLOR_CHOICES = ['#FF8A65', '#4DB6AC', '#64B5F6', '#9575CD', '#F06292', '#FFB74D', '#81C784', '#A1887F'];
+import {
+  COLOR_CHOICES,
+  EMOJI_CHOICES,
+  extractInviteCode,
+  formatAccountHandle,
+  mapAuthError,
+  normalizeAccountToEmail,
+} from '../utils/authHelpers';
 
 interface CircleAdminModalProps {
   mode: 'switch' | 'create' | 'join' | 'admin' | 'profile';
@@ -26,6 +33,8 @@ interface CircleAdminModalProps {
   activeCircle: CircleDoc | null;
   members: MemberDoc[];
   currentUid: string;
+  user: User;
+  onAuthUpdated: () => void;
   onClose: () => void;
   onSelectCircle: (circleId: string) => void;
   onNotify: (msg: string, isError?: boolean) => void;
@@ -38,6 +47,8 @@ export function CircleAdminModal({
   activeCircle,
   members,
   currentUid,
+  user,
+  onAuthUpdated,
   onClose,
   onSelectCircle,
   onNotify,
@@ -50,13 +61,20 @@ export function CircleAdminModal({
   const [busy, setBusy] = useState(false);
 
   const me = members.find((m) => m.uid === currentUid);
-  const [nickname, setNickname] = useState(me?.nickname || '');
+  const [nickname, setNickname] = useState(me?.nickname || user.displayName || '');
   const [avatarEmoji, setAvatarEmoji] = useState(me?.avatarEmoji || '🎉');
   const [avatarColor, setAvatarColor] = useState(me?.avatarColor || '#FF8A65');
   const [renameValue, setRenameValue] = useState(activeCircle?.name || '');
 
+  // Account binding state (for anonymous -> account/password in-place upgrade)
+  const [bindHandle, setBindHandle] = useState('');
+  const [bindPassword, setBindPassword] = useState('');
+  const [bindError, setBindError] = useState<string | null>(null);
+  const [bindBusy, setBindBusy] = useState(false);
+
   const isOwner = activeCircle?.ownerId === currentUid;
   const isAdmin = Boolean(activeCircle && activeCircle.adminIds.includes(currentUid));
+  const isGoogleUser = user.providerData.some((p) => p.providerId === 'google.com');
 
   const copyInviteLink = async () => {
     if (!activeCircle) return;
@@ -93,13 +111,17 @@ export function CircleAdminModal({
 
   const handleJoin = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!inviteCodeInput.trim() || busy) return;
+    const extracted = extractInviteCode(inviteCodeInput);
+    if (extracted.length < 6 || busy) {
+      onNotify('请输入或粘贴有效的圈子邀请口令', true);
+      return;
+    }
     setBusy(true);
     try {
       const res = await apiRequest<{ circleId: string }>('/api/circles/join', {
         method: 'POST',
         body: JSON.stringify({
-          inviteCode: inviteCodeInput.trim().toUpperCase(),
+          inviteCode: extracted,
           nickname: nickname.trim() || undefined,
           avatarEmoji,
           avatarColor,
@@ -117,22 +139,54 @@ export function CircleAdminModal({
 
   const handleProfileSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeCircle || !nickname.trim() || busy) return;
+    const cleanNick = nickname.trim().slice(0, 30);
+    if (!activeCircle || !cleanNick || busy) return;
     setBusy(true);
     const path = `circles/${activeCircle.id}/members/${currentUid}`;
     try {
       await updateDoc(doc(db, path), {
-        nickname: nickname.trim().slice(0, 30),
+        nickname: cleanNick,
         avatarEmoji,
         avatarColor,
         lastSeenAt: Timestamp.now(),
       });
+      await updateProfile(user, { displayName: cleanNick }).catch(() => {});
       onNotify('圈内昵称和头像已更新');
       onClose();
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, path);
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleBindAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (bindBusy || !user.isAnonymous) return;
+    const normalized = normalizeAccountToEmail(bindHandle);
+    if (normalized.error || !normalized.email) {
+      setBindError(normalized.error || '登录账号格式无效');
+      return;
+    }
+    if (bindPassword.length < 6) {
+      setBindError('登录密码至少需要 6 位字符。');
+      return;
+    }
+    setBindError(null);
+    setBindBusy(true);
+    try {
+      const credential = EmailAuthProvider.credential(normalized.email, bindPassword);
+      await linkWithCredential(user, credential);
+      await user.reload();
+      setBindHandle('');
+      setBindPassword('');
+      onAuthUpdated();
+      onNotify('已成功绑定登录账号，换设备也可登录回来！');
+    } catch (err) {
+      const mapped = mapAuthError(err, 'link');
+      setBindError(mapped.message);
+    } finally {
+      setBindBusy(false);
     }
   };
 
@@ -161,7 +215,7 @@ export function CircleAdminModal({
             {tab === 'create' && '创建新的好友圈子'}
             {tab === 'join' && '通过口令加入圈子'}
             {tab === 'admin' && '圈子管理与权限'}
-            {tab === 'profile' && '我的圈内名片'}
+            {tab === 'profile' && '我的名片与账号安全'}
           </h3>
           <button
             type="button"
@@ -303,16 +357,21 @@ export function CircleAdminModal({
         {tab === 'join' && (
           <form onSubmit={handleJoin} className="space-y-4">
             <label className="block">
-              <span className="text-xs font-medium text-[#6B6155]">邀请口令 *</span>
-              <input
-                type="text"
+              <span className="text-xs font-medium text-[#6B6155]">邀请口令或微信群分享全文 *</span>
+              <textarea
+                rows={2}
                 required
-                maxLength={16}
+                maxLength={400}
                 value={inviteCodeInput}
-                onChange={(e) => setInviteCodeInput(e.target.value.toUpperCase())}
-                placeholder="例如：AB3D7K9M"
-                className="mt-1 w-full rounded-xl border border-[#E5DDD0] bg-[#FAF8F4] px-3 py-2 text-sm font-mono uppercase tracking-wider"
+                onChange={(e) => setInviteCodeInput(e.target.value)}
+                placeholder="例如：PK3XCJN2，或直接粘贴微信群邀请全文/链接"
+                className="mt-1 w-full rounded-xl border border-[#E5DDD0] bg-[#FAF8F4] px-3 py-2 text-sm text-[#2D2A26]"
               />
+              {inviteCodeInput.trim() && extractInviteCode(inviteCodeInput) && (
+                <span className="mt-1 block text-xs text-[#1E7A5B]">
+                  已提取口令：<strong className="font-mono">{extractInviteCode(inviteCodeInput)}</strong>
+                </span>
+              )}
             </label>
             <label className="block">
               <span className="text-xs font-medium text-[#6B6155]">你的圈内昵称（选填）</span>
@@ -327,7 +386,7 @@ export function CircleAdminModal({
             </label>
             <button
               type="submit"
-              disabled={busy || inviteCodeInput.trim().length < 6}
+              disabled={busy || extractInviteCode(inviteCodeInput).length < 6}
               className="w-full py-2.5 rounded-2xl bg-[#2D2A26] text-white text-sm font-semibold disabled:opacity-50 cursor-pointer"
             >
               {busy ? '验证中...' : '加入该圈子'}
@@ -336,77 +395,150 @@ export function CircleAdminModal({
         )}
 
         {tab === 'profile' && activeCircle && (
-          <form onSubmit={handleProfileSave} className="space-y-4">
-            <div className="flex items-center gap-3 p-3 rounded-2xl bg-[#FAF8F4] border border-[#EDE6DA]">
-              <div
-                className="w-12 h-12 rounded-2xl flex items-center justify-center text-2xl text-white shadow-xs"
-                style={{ backgroundColor: avatarColor }}
-              >
-                {avatarEmoji}
-              </div>
-              <div>
-                <div className="font-bold text-sm text-[#2D2A26]">{nickname || '未命名朋友'}</div>
-                <div className="text-xs text-[#8E8273]">
-                  角色：{me?.role === 'owner' ? '圈主' : me?.role === 'co_admin' ? '协管员' : '圈内成员'}
+          <div className="space-y-5">
+            <form onSubmit={handleProfileSave} className="space-y-4">
+              <div className="flex items-center gap-3 p-3 rounded-2xl bg-[#FAF8F4] border border-[#EDE6DA]">
+                <div
+                  className="w-12 h-12 rounded-2xl flex items-center justify-center text-2xl text-white shadow-xs"
+                  style={{ backgroundColor: avatarColor }}
+                >
+                  {avatarEmoji}
+                </div>
+                <div>
+                  <div className="font-bold text-sm text-[#2D2A26]">{nickname || '未命名朋友'}</div>
+                  <div className="text-xs text-[#8E8273]">
+                    角色：{me?.role === 'owner' ? '圈主' : me?.role === 'co_admin' ? '协管员' : '圈内成员'}
+                  </div>
                 </div>
               </div>
-            </div>
 
-            <label className="block">
-              <span className="text-xs font-medium text-[#6B6155]">昵称</span>
-              <input
-                type="text"
-                required
-                maxLength={30}
-                value={nickname}
-                onChange={(e) => setNickname(e.target.value)}
-                className="mt-1 w-full rounded-xl border border-[#E5DDD0] bg-[#FAF8F4] px-3 py-2 text-sm"
-              />
-            </label>
+              <label className="block">
+                <span className="text-xs font-medium text-[#6B6155]">昵称</span>
+                <input
+                  type="text"
+                  required
+                  maxLength={30}
+                  value={nickname}
+                  onChange={(e) => setNickname(e.target.value)}
+                  className="mt-1 w-full rounded-xl border border-[#E5DDD0] bg-[#FAF8F4] px-3 py-2 text-sm"
+                />
+              </label>
 
-            <div>
-              <span className="text-xs font-medium text-[#6B6155]">头像 Emoji</span>
-              <div className="flex flex-wrap gap-2 mt-1.5">
-                {EMOJI_CHOICES.map((em) => (
+              <div>
+                <span className="text-xs font-medium text-[#6B6155]">头像 Emoji</span>
+                <div className="flex flex-wrap gap-2 mt-1.5">
+                  {EMOJI_CHOICES.map((em) => (
+                    <button
+                      key={em}
+                      type="button"
+                      onClick={() => setAvatarEmoji(em)}
+                      className={`w-9 h-9 rounded-xl text-lg flex items-center justify-center border cursor-pointer ${
+                        avatarEmoji === em ? 'bg-[#FFF0E8] border-[#FF7340]' : 'bg-[#FAF8F4] border-[#EDE6DA]'
+                      }`}
+                    >
+                      {em}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <span className="text-xs font-medium text-[#6B6155]">头像背景色</span>
+                <div className="flex flex-wrap gap-2 mt-1.5">
+                  {COLOR_CHOICES.map((col) => (
+                    <button
+                      key={col}
+                      type="button"
+                      onClick={() => setAvatarColor(col)}
+                      className={`w-8 h-8 rounded-full border-2 cursor-pointer ${
+                        avatarColor === col ? 'border-[#2D2A26] scale-110' : 'border-white'
+                      }`}
+                      style={{ backgroundColor: col }}
+                    />
+                  ))}
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={busy || !nickname.trim()}
+                className="w-full py-2.5 rounded-2xl bg-[#FF7340] text-white text-sm font-semibold disabled:opacity-50 cursor-pointer"
+              >
+                {busy ? '保存中...' : '保存名片'}
+              </button>
+            </form>
+
+            <div className="pt-4 border-t border-dashed border-[#EAE2D6]">
+              {user.isAnonymous ? (
+                <form
+                  onSubmit={handleBindAccount}
+                  className="rounded-2xl bg-[#FFFAF6] border border-[#F5D8C5] p-4 space-y-3"
+                >
+                  <div className="flex items-start gap-2">
+                    <Lock className="w-4 h-4 text-[#C8532B] shrink-0 mt-0.5" />
+                    <div>
+                      <div className="text-xs font-bold text-[#8F3E1E]">
+                        绑定登录账号与密码（跨设备漫游）
+                      </div>
+                      <p className="text-xs text-[#9C5C3D] mt-0.5 leading-relaxed">
+                        当前为免密本机账号。绑定后换手机或电脑也能登录回来，原有圈子与报名记录全部保留。
+                      </p>
+                    </div>
+                  </div>
+                  <label className="block">
+                    <span className="text-xs font-medium text-[#6B6155]">
+                      登录账号（用户名 / 手机号 / 邮箱）
+                    </span>
+                    <input
+                      type="text"
+                      maxLength={120}
+                      value={bindHandle}
+                      onChange={(e) => setBindHandle(e.target.value)}
+                      placeholder="例如：ajie / 13800138000 / ajie@qq.com"
+                      className="mt-1 w-full rounded-xl border border-[#E5DDD0] bg-white px-3 py-2 text-sm text-[#2D2A26]"
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="text-xs font-medium text-[#6B6155]">设置登录密码（至少 6 位）</span>
+                    <input
+                      type="password"
+                      value={bindPassword}
+                      onChange={(e) => setBindPassword(e.target.value)}
+                      placeholder="请输入至少 6 位密码"
+                      className="mt-1 w-full rounded-xl border border-[#E5DDD0] bg-white px-3 py-2 text-sm text-[#2D2A26]"
+                    />
+                  </label>
+                  {bindError && (
+                    <div
+                      role="alert"
+                      className="rounded-xl bg-[#FEF2F2] border border-[#FECACA] px-3 py-2 text-xs font-medium text-[#B91C1C]"
+                    >
+                      {bindError}
+                    </div>
+                  )}
                   <button
-                    key={em}
-                    type="button"
-                    onClick={() => setAvatarEmoji(em)}
-                    className={`w-9 h-9 rounded-xl text-lg flex items-center justify-center border cursor-pointer ${
-                      avatarEmoji === em ? 'bg-[#FFF0E8] border-[#FF7340]' : 'bg-[#FAF8F4] border-[#EDE6DA]'
-                    }`}
+                    type="submit"
+                    disabled={bindBusy}
+                    className="w-full py-2.5 rounded-xl bg-[#2D2A26] text-white text-xs font-bold hover:bg-[#433E38] disabled:opacity-60 cursor-pointer"
                   >
-                    {em}
+                    {bindBusy ? '绑定中...' : '确认绑定账号密码'}
                   </button>
-                ))}
-              </div>
+                </form>
+              ) : (
+                <div className="rounded-2xl bg-[#ECF8F3] border border-[#BDE4D5] p-3.5 flex items-start gap-2.5">
+                  <ShieldCheck className="w-4 h-4 text-[#1E7A5B] shrink-0 mt-0.5" />
+                  <div className="text-xs text-[#1D7A5A] leading-relaxed min-w-0">
+                    <div className="font-bold">账号安全已就绪</div>
+                    <div className="mt-0.5 break-all">
+                      {isGoogleUser
+                        ? `登录方式：Google 账号（${user.email || '已绑定'}）`
+                        : `已绑定登录账号：${formatAccountHandle(user.email)}（可在任意设备登录）`}
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
-
-            <div>
-              <span className="text-xs font-medium text-[#6B6155]">头像背景色</span>
-              <div className="flex flex-wrap gap-2 mt-1.5">
-                {COLOR_CHOICES.map((col) => (
-                  <button
-                    key={col}
-                    type="button"
-                    onClick={() => setAvatarColor(col)}
-                    className={`w-8 h-8 rounded-full border-2 cursor-pointer ${
-                      avatarColor === col ? 'border-[#2D2A26] scale-110' : 'border-white'
-                    }`}
-                    style={{ backgroundColor: col }}
-                  />
-                ))}
-              </div>
-            </div>
-
-            <button
-              type="submit"
-              disabled={busy || !nickname.trim()}
-              className="w-full py-2.5 rounded-2xl bg-[#FF7340] text-white text-sm font-semibold disabled:opacity-50 cursor-pointer"
-            >
-              {busy ? '保存中...' : '保存名片'}
-            </button>
-          </form>
+          </div>
         )}
 
         {tab === 'admin' && activeCircle && isAdmin && (

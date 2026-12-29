@@ -10,7 +10,7 @@
 ## 核心功能
 
 - **多圈子隔离与权限体系**
-  - 使用 Google 账号一键登录，支持创建多个互相隔离的社交圈子（如「开黑小队」「滑雪跨年群」），首次建圈可勾选初始化 3 张示例活动方便体验。
+  - 支持**免 Google 邀请链接/口令一键建号**（可选随时绑定账号密码跨设备登录）与 **Google 账号登录**；支持创建多个互相隔离的社交圈子（如「开黑小队」「滑雪跨年群」），首次建圈可勾选初始化 3 张示例活动方便体验。
   - 通过专属邀请链接（`?join=CODE`）或 8 位邀请口令加入圈子；成员可在圈内自定义昵称、Emoji 与头像颜色。
   - 完整的 **圈主 / 协管员 / 活动发起人 / 普通成员** 权限控制：圈主可重置或停用邀请口令、任免协管员；管理员与发起人可置顶重点活动、切换「全员共编 / 仅发起人改核心信息」、敲定并锁定时间地点与 AA 账单。
 - **休假重合日历**
@@ -37,7 +37,7 @@
 
 - **前端**：React 19 + TypeScript + Vite 6 + Tailwind CSS v4 + `lucide-react`
 - **后端**：Express 4 + Firebase Admin SDK（校验 ID Token，承接圈子生命周期、权限管理、拼车原子占座、AA 账单校验与双向结算状态机）
-- **数据与认证**：Cloud Firestore Enterprise（命名数据库 `lily-youju-db`）+ Firebase Authentication（Google 登录）
+- **数据与认证**：Cloud Firestore Enterprise（命名数据库 `lily-youju-db`）+ Firebase Authentication（匿名免密 / 账号密码 / Google 登录）
 - **部署托管**：Google Cloud Run（`asia-southeast1`，`nodejs22`）
 
 ```text
