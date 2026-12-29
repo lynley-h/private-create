@@ -23,12 +23,18 @@ export interface CandidateSlot {
 export interface CircleDoc {
   id: string;
   name: string;
-  inviteCode: string;
-  inviteEnabled: boolean;
+  inviteCode?: string;
+  inviteEnabled?: boolean;
   ownerId: string;
   adminIds: string[];
   memberIds: string[];
   createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface CircleInviteSecretDoc {
+  inviteCode: string;
+  inviteEnabled: boolean;
   updatedAt?: Timestamp;
 }
 
@@ -78,9 +84,15 @@ export interface EventDoc {
   editPolicy: EditPolicy;
   isLocked: boolean;
   isPinned: boolean;
+  carpoolEnabled?: boolean;
+  checklistEnabled?: boolean;
   aaEnabled: boolean;
   aaLocked: boolean;
   status: 'active' | 'archived';
+  lastEditedAt?: Timestamp;
+  lastEditedBy?: string;
+  lastEditSummary?: string;
+  lastLogId?: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -106,6 +118,7 @@ export interface RsvpDoc {
   leaveTime: string;
   plusOnes: number;
   note: string;
+  lastLogId?: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -142,6 +155,7 @@ export interface ChecklistItemDoc {
   title: string;
   ownerMemberId: string;
   isDone: boolean;
+  lastLogId?: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -193,6 +207,7 @@ export interface ActivityLogDoc {
   actorMemberId: string;
   actionType: string;
   summary: string;
+  targetId?: string;
   createdAt?: Timestamp;
 }
 
@@ -235,6 +250,17 @@ export const CATEGORY_META: Record<
     text: 'text-[#1E7A5B]',
     border: 'border-[#B8E3D3]',
   },
+};
+
+export const CATEGORY_DEFAULT_MODULES: Record<
+  EventCategory,
+  { carpoolEnabled: boolean; checklistEnabled: boolean; aaEnabled: boolean }
+> = {
+  newyear: { carpoolEnabled: true, checklistEnabled: true, aaEnabled: true },
+  ski: { carpoolEnabled: true, checklistEnabled: true, aaEnabled: true },
+  game: { carpoolEnabled: false, checklistEnabled: false, aaEnabled: false },
+  dinner: { carpoolEnabled: false, checklistEnabled: false, aaEnabled: true },
+  other: { carpoolEnabled: false, checklistEnabled: false, aaEnabled: false },
 };
 
 export const CHECKLIST_CATEGORY_META: Record<ChecklistCategory, { label: string; emoji: string }> = {

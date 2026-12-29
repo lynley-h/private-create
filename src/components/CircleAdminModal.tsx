@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Check,
   Copy,
@@ -14,9 +14,9 @@ import {
   X,
 } from 'lucide-react';
 import { EmailAuthProvider, linkWithCredential, updateProfile, type User } from 'firebase/auth';
-import { doc, Timestamp, updateDoc } from 'firebase/firestore';
+import { doc, onSnapshot, serverTimestamp, updateDoc } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
-import type { CircleDoc, MemberDoc } from '../types';
+import type { CircleDoc, CircleInviteSecretDoc, MemberDoc } from '../types';
 import { apiRequest } from '../utils/api';
 import {
   COLOR_CHOICES,
@@ -76,10 +76,62 @@ export function CircleAdminModal({
   const isAdmin = Boolean(activeCircle && activeCircle.adminIds.includes(currentUid));
   const isGoogleUser = user.providerData.some((p) => p.providerId === 'google.com');
 
+  const [inviteSecret, setInviteSecret] = useState<CircleInviteSecretDoc | null>(null);
+  const [inviteLoading, setInviteLoading] = useState(false);
+
+  useEffect(() => {
+    if (!activeCircle || !isAdmin) {
+      setInviteSecret(null);
+      return;
+    }
+    let cancelled = false;
+    let migrated = false;
+    setInviteLoading(true);
+    const secretRef = doc(db, 'circles', activeCircle.id, 'adminSecrets', 'invite');
+    const unsub = onSnapshot(
+      secretRef,
+      (snap) => {
+        if (cancelled) return;
+        if (snap.exists()) {
+          setInviteSecret(snap.data() as CircleInviteSecretDoc);
+          setInviteLoading(false);
+        } else if (!migrated) {
+          migrated = true;
+          apiRequest<CircleInviteSecretDoc>(`/api/circles/${activeCircle.id}/invite`)
+            .then((res) => {
+              if (!cancelled) {
+                setInviteSecret({
+                  inviteCode: res.inviteCode,
+                  inviteEnabled: res.inviteEnabled,
+                });
+              }
+            })
+            .catch(() => {})
+            .finally(() => {
+              if (!cancelled) setInviteLoading(false);
+            });
+        } else {
+          setInviteLoading(false);
+        }
+      },
+      (err) => {
+        setInviteLoading(false);
+        handleFirestoreError(err, OperationType.GET, `circles/${activeCircle.id}/adminSecrets/invite`);
+      }
+    );
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [activeCircle?.id, isAdmin]);
+
+  const inviteCode = inviteSecret?.inviteCode || '';
+  const inviteEnabled = inviteSecret?.inviteEnabled ?? true;
+
   const copyInviteLink = async () => {
-    if (!activeCircle) return;
-    const url = `${window.location.origin}/?join=${activeCircle.inviteCode}`;
-    const text = `来加入我们的好友组局看板「${activeCircle.name}」吧！\n邀请口令：${activeCircle.inviteCode}\n直达链接：${url}`;
+    if (!activeCircle || !inviteCode) return;
+    const url = `${window.location.origin}/?join=${inviteCode}`;
+    const text = `来加入我们的好友组局看板「${activeCircle.name}」吧！\n邀请口令：${inviteCode}\n直达链接：${url}`;
     await navigator.clipboard.writeText(text);
     onNotify('已复制邀请链接与口令，直接发回微信群即可');
   };
@@ -148,7 +200,7 @@ export function CircleAdminModal({
         nickname: cleanNick,
         avatarEmoji,
         avatarColor,
-        lastSeenAt: Timestamp.now(),
+        lastSeenAt: serverTimestamp(),
       });
       await updateProfile(user, { displayName: cleanNick }).catch(() => {});
       onNotify('圈内昵称和头像已更新');
@@ -278,7 +330,7 @@ export function CircleAdminModal({
                       )}
                     </div>
                     <div className="text-xs text-[#8E8273] mt-0.5">
-                      {c.memberIds.length} 位成员 · 口令 {c.inviteCode}
+                      {c.memberIds.length} 位成员
                     </div>
                   </div>
                   {active && <Check className="w-4 h-4 text-[#FF7340]" />}
@@ -547,26 +599,27 @@ export function CircleAdminModal({
             <div className="rounded-2xl bg-[#FFF6F0] border border-[#F6C8AD] p-3.5 space-y-2.5">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-bold text-[#9C4221] flex items-center gap-1">
-                  <KeyRound className="w-3.5 h-3.5" /> 圈子邀请口令
+                  <KeyRound className="w-3.5 h-3.5" /> 圈子邀请口令（仅管理员可见）
                 </span>
                 <span
                   className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
-                    activeCircle.inviteEnabled
+                    inviteEnabled
                       ? 'bg-[#ECF8F3] text-[#1E7A5B]'
                       : 'bg-[#FEE2E2] text-[#B91C1C]'
                   }`}
                 >
-                  {activeCircle.inviteEnabled ? '启用中' : '已停用'}
+                  {inviteLoading ? '加载中' : inviteEnabled ? '启用中' : '已停用'}
                 </span>
               </div>
               <div className="flex items-center gap-2">
                 <code className="flex-1 bg-white px-3 py-2 rounded-xl border border-[#F1CFB9] font-mono text-sm font-bold tracking-widest text-center text-[#2D2A26]">
-                  {activeCircle.inviteCode}
+                  {inviteCode || (inviteLoading ? '······' : '暂未获取')}
                 </code>
                 <button
                   type="button"
+                  disabled={!inviteCode}
                   onClick={copyInviteLink}
-                  className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-[#FF7340] text-white text-xs font-semibold cursor-pointer"
+                  className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-[#FF7340] text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
                 >
                   <Copy className="w-3.5 h-3.5" /> 复制
                 </button>
@@ -583,16 +636,16 @@ export function CircleAdminModal({
                   </button>
                   <button
                     type="button"
-                    disabled={busy}
+                    disabled={busy || !inviteCode}
                     onClick={() =>
                       runAdminAction(
-                        { action: 'toggle_invite', enabled: !activeCircle.inviteEnabled },
-                        activeCircle.inviteEnabled ? '已停用邀请口令' : '已重新启用邀请口令'
+                        { action: 'toggle_invite', enabled: !inviteEnabled },
+                        inviteEnabled ? '已停用邀请口令' : '已重新启用邀请口令'
                       )
                     }
-                    className="flex-1 py-1.5 rounded-xl bg-white border border-[#EBC4AA] text-xs font-medium text-[#7C3E22] cursor-pointer"
+                    className="flex-1 py-1.5 rounded-xl bg-white border border-[#EBC4AA] text-xs font-medium text-[#7C3E22] cursor-pointer disabled:opacity-50"
                   >
-                    {activeCircle.inviteEnabled ? '停用口令' : '重新启用'}
+                    {inviteEnabled ? '停用口令' : '重新启用'}
                   </button>
                 </div>
               )}
@@ -685,7 +738,7 @@ export function CircleAdminModal({
                               onClick={() =>
                                 runAdminAction(
                                   { action: 'remove_member', targetUid: m.uid },
-                                  `已移除「${m.nickname}」`
+                                  `已移除「${m.nickname}」并自动轮换邀请口令`
                                 )
                               }
                               aria-label="移除成员"
@@ -700,6 +753,41 @@ export function CircleAdminModal({
                   );
                 })}
             </div>
+
+            {members.some((m) => m.isRemoved) && (
+              <div className="space-y-2 pt-2 border-t border-dashed border-[#EDE6DA]">
+                <div className="text-xs font-semibold text-[#8E8273]">
+                  已移出成员（默认禁止凭口令重入）
+                </div>
+                {members
+                  .filter((m) => m.isRemoved)
+                  .map((m) => (
+                    <div
+                      key={m.uid}
+                      className="flex items-center justify-between gap-2 rounded-2xl bg-[#F7F3EC] border border-[#EDE6DA] px-3 py-2 text-xs"
+                    >
+                      <span className="text-[#6B6155] truncate">{m.nickname}</span>
+                      {isOwner ? (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            runAdminAction(
+                              { action: 'unban_member', targetUid: m.uid },
+                              `已解除「${m.nickname}」的重入限制，可用新口令重新加入`
+                            )
+                          }
+                          className="px-2.5 py-1 rounded-lg bg-white border border-[#E5DDD0] text-[11px] font-medium text-[#5C5347] hover:border-[#FF7340] cursor-pointer shrink-0"
+                        >
+                          解除重入限制
+                        </button>
+                      ) : (
+                        <span className="text-[11px] text-[#8E8273] shrink-0">仅圈主可解除限制</span>
+                      )}
+                    </div>
+                  ))}
+              </div>
+            )}
           </div>
         )}
       </div>

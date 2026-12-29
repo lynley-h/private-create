@@ -24,13 +24,11 @@ import {
   type User,
 } from 'firebase/auth';
 import {
-  addDoc,
   collection,
   doc,
   onSnapshot,
   query,
   serverTimestamp,
-  Timestamp,
   updateDoc,
   where,
   type Unsubscribe,
@@ -64,6 +62,7 @@ import {
   normalizeAccountToEmail,
   type AuthActionResult,
 } from './utils/authHelpers';
+import { readAckedEditMillis, writeAckedEditMillis } from './utils/icsAndSummary';
 
 const ACTIVE_CIRCLE_STORAGE_KEY = 'gatherboard_active_circle_id';
 
@@ -126,6 +125,16 @@ export default function App() {
   >(null);
   const [toast, setToast] = useState<{ msg: string; isError?: boolean } | null>(null);
   const [autoJoinHandled, setAutoJoinHandled] = useState(false);
+  const [ackVersion, setAckVersion] = useState(0);
+
+  const handleAckEdit = useCallback(
+    (eventId: string, editMillis: number) => {
+      if (!user || !activeCircleId || editMillis <= 0) return;
+      writeAckedEditMillis(user.uid, activeCircleId, eventId, editMillis);
+      setAckVersion((v) => v + 1);
+    },
+    [user?.uid, activeCircleId]
+  );
 
   const notify = useCallback((msg: string, isError = false) => {
     setToast({ msg, isError });
@@ -284,7 +293,7 @@ export default function App() {
     if (seenSnapshotRef.current[cid] === undefined) {
       seenSnapshotRef.current[cid] = myMember.lastSeenAt?.toMillis?.() || 0;
       const memberPath = `circles/${cid}/members/${user.uid}`;
-      updateDoc(doc(db, memberPath), { lastSeenAt: Timestamp.now() }).catch(() => {});
+      updateDoc(doc(db, memberPath), { lastSeenAt: serverTimestamp() }).catch(() => {});
     }
   }, [activeCircle?.id, user?.uid, Boolean(myMember)]);
 
@@ -594,26 +603,6 @@ export default function App() {
     setSelectedEventId(null);
   };
 
-  const logActivity = useCallback(
-    async (actionType: string, summary: string, eventId = '') => {
-      if (!activeCircle || !user) return;
-      const colPath = `circles/${activeCircle.id}/activityLogs`;
-      try {
-        await addDoc(collection(db, colPath), {
-          circleId: activeCircle.id,
-          eventId,
-          actorMemberId: user.uid,
-          actionType: actionType.slice(0, 40),
-          summary: summary.slice(0, 300),
-          createdAt: serverTimestamp(),
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, colPath);
-      }
-    },
-    [activeCircle?.id, user?.uid]
-  );
-
   // Loading state
   if (!authReady || joiningCircle) {
     return (
@@ -853,7 +842,6 @@ export default function App() {
                   setPrefillDate(dateKey);
                   setShowCreateEvent(true);
                 }}
-                onLogActivity={logActivity}
                 showAddModal={showAddAvailModal}
                 onCloseAddModal={() => setShowAddAvailModal(false)}
                 onOpenAddModal={() => setShowAddAvailModal(true)}
@@ -920,16 +908,37 @@ export default function App() {
                 <div className="space-y-3.5">
                   {sortedEvents.map((ev) => {
                     const seenAt = seenSnapshotRef.current[activeCircle.id] || 0;
-                    const updatedAt = ev.updatedAt?.toMillis?.() || 0;
-                    const isUnread = seenAt > 0 && updatedAt > seenAt;
+                    const evRsvps = rsvps.filter((r) => r.eventId === ev.id);
+                    const evCarpools = carpools.filter((c) => c.eventId === ev.id);
+                    const evChecklist = checklist.filter((c) => c.eventId === ev.id);
+                    const evExpenses = expenses.filter((x) => x.eventId === ev.id);
+                    const evComments = comments.filter((c) => c.eventId === ev.id);
+
+                    const latestActivityMs = Math.max(
+                      ev.updatedAt?.toMillis?.() || 0,
+                      ev.lastEditedAt?.toMillis?.() || 0,
+                      ...evRsvps.map((r) => r.updatedAt?.toMillis?.() || 0),
+                      ...evCarpools.map((c) => c.updatedAt?.toMillis?.() || 0),
+                      ...evChecklist.map((c) => c.updatedAt?.toMillis?.() || 0),
+                      ...evExpenses.map((x) => x.updatedAt?.toMillis?.() || 0),
+                      ...evComments.map((c) => c.updatedAt?.toMillis?.() || 0)
+                    );
+                    const isUnread = seenAt > 0 && latestActivityMs > seenAt;
+                    // ackVersion ensures re-read after acknowledging an edit banner
+                    const ackedEditMillis =
+                      ackVersion >= 0 ? readAckedEditMillis(user.uid, activeCircle.id, ev.id) : 0;
 
                     return (
                       <EventCard
                         key={ev.id}
                         event={ev}
-                        rsvps={rsvps.filter((r) => r.eventId === ev.id)}
-                        carpools={carpools.filter((c) => c.eventId === ev.id)}
-                        checklist={checklist.filter((c) => c.eventId === ev.id)}
+                        currentUid={user.uid}
+                        membersById={membersById}
+                        rsvps={evRsvps}
+                        carpools={evCarpools}
+                        checklist={evChecklist}
+                        expensesCount={evExpenses.length}
+                        ackedEditMillis={ackedEditMillis}
                         isUnread={isUnread}
                         onSelect={() => setSelectedEventId(ev.id)}
                       />
@@ -1002,6 +1011,12 @@ export default function App() {
           settlements={settlements}
           comments={comments}
           activityLogs={activityLogs}
+          ackedEditMillis={
+            ackVersion >= 0
+              ? readAckedEditMillis(user.uid, activeCircle.id, selectedEvent.id)
+              : 0
+          }
+          onAckEdit={handleAckEdit}
           onClose={() => setSelectedEventId(null)}
           onEdit={() => {
             setEditingEvent(selectedEvent);
@@ -1009,7 +1024,6 @@ export default function App() {
             setShowCreateEvent(true);
           }}
           onNotify={notify}
-          onLogActivity={logActivity}
         />
       )}
 
@@ -1021,12 +1035,20 @@ export default function App() {
           editingEvent={editingEvent}
           prefillDate={prefillDate}
           availabilities={availabilities}
+          existingCounts={
+            editingEvent
+              ? {
+                  carpoolsCount: carpools.filter((c) => c.eventId === editingEvent.id).length,
+                  checklistCount: checklist.filter((c) => c.eventId === editingEvent.id).length,
+                  expensesCount: expenses.filter((x) => x.eventId === editingEvent.id).length,
+                }
+              : undefined
+          }
           onClose={() => {
             setShowCreateEvent(false);
             setEditingEvent(null);
             setPrefillDate(null);
           }}
-          onLogActivity={logActivity}
         />
       )}
 

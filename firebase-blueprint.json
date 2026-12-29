@@ -6,15 +6,13 @@
       "type": "object",
       "properties": {
         "name": { "type": "string", "maxLength": 60 },
-        "inviteCode": { "type": "string", "maxLength": 16, "pattern": "^[A-Z0-9]+$" },
-        "inviteEnabled": { "type": "boolean" },
         "ownerId": { "type": "string", "maxLength": 128 },
         "adminIds": { "type": "array", "items": { "type": "string" } },
         "memberIds": { "type": "array", "items": { "type": "string" } },
         "createdAt": { "type": "string" },
         "updatedAt": { "type": "string" }
       },
-      "required": ["name", "inviteCode", "inviteEnabled", "ownerId", "adminIds", "memberIds", "createdAt", "updatedAt"]
+      "required": ["name", "ownerId", "adminIds", "memberIds", "createdAt", "updatedAt"]
     },
     "CircleInvite": {
       "title": "CircleInvite",
@@ -26,6 +24,17 @@
         "createdAt": { "type": "string" }
       },
       "required": ["circleId", "enabled", "createdAt"]
+    },
+    "CircleInviteSecret": {
+      "title": "CircleInviteSecret",
+      "description": "Admin-only circle invite secret document stored under adminSecrets/{secretId}.",
+      "type": "object",
+      "properties": {
+        "inviteCode": { "type": "string", "maxLength": 16, "pattern": "^[A-Z0-9]+$" },
+        "inviteEnabled": { "type": "boolean" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["inviteCode", "inviteEnabled", "updatedAt"]
     },
     "Member": {
       "title": "Member",
@@ -85,9 +94,15 @@
         "editPolicy": { "type": "string", "enum": ["all_members", "host_admin_only"] },
         "isLocked": { "type": "boolean" },
         "isPinned": { "type": "boolean" },
+        "carpoolEnabled": { "type": "boolean" },
+        "checklistEnabled": { "type": "boolean" },
         "aaEnabled": { "type": "boolean" },
         "aaLocked": { "type": "boolean" },
         "status": { "type": "string", "enum": ["active", "archived"] },
+        "lastEditedAt": { "type": "string" },
+        "lastEditedBy": { "type": "string", "maxLength": 128 },
+        "lastEditSummary": { "type": "string", "maxLength": 160 },
+        "lastLogId": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string" },
         "updatedAt": { "type": "string" }
       },
@@ -121,6 +136,7 @@
         "leaveTime": { "type": "string", "maxLength": 20 },
         "plusOnes": { "type": "number" },
         "note": { "type": "string", "maxLength": 200 },
+        "lastLogId": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string" },
         "updatedAt": { "type": "string" }
       },
@@ -159,6 +175,7 @@
         "title": { "type": "string", "maxLength": 120 },
         "ownerMemberId": { "type": "string", "maxLength": 128 },
         "isDone": { "type": "boolean" },
+        "lastLogId": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string" },
         "updatedAt": { "type": "string" }
       },
@@ -226,14 +243,16 @@
         "actorMemberId": { "type": "string", "maxLength": 128 },
         "actionType": { "type": "string", "maxLength": 40 },
         "summary": { "type": "string", "maxLength": 300 },
+        "targetId": { "type": "string", "description": "Optional target sub-document ID mutated in the same atomic batch" },
         "createdAt": { "type": "string" }
       },
       "required": ["circleId", "eventId", "actorMemberId", "actionType", "summary", "createdAt"]
     }
   },
   "firestore": {
-    "/circles/{circleId}": { "schema": "Circle", "description": "Friend circle root document (server writes only)." },
+    "/circles/{circleId}": { "schema": "Circle", "description": "Friend circle root document (server writes only; no invite secret)." },
     "/circleInvites/{inviteCode}": { "schema": "CircleInvite", "description": "Server-only invite lookup table." },
+    "/circles/{circleId}/adminSecrets/{secretId}": { "schema": "CircleInviteSecret", "description": "Admin-only circle secrets such as inviteCode and inviteEnabled (server writes only)." },
     "/circles/{circleId}/members/{memberUid}": { "schema": "Member", "description": "Circle member profiles without PII." },
     "/circles/{circleId}/availabilities/{availId}": { "schema": "Availability", "description": "Personal availability and vacation windows." },
     "/circles/{circleId}/events/{eventId}": { "schema": "Event", "description": "GatherBoard activity cards." },

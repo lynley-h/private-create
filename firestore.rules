@@ -1,34 +1,36 @@
 rules_version = '2';
 
 // Assumed Data Model:
-// - /circles/{circleId}: server-managed circle root { name, inviteCode, inviteEnabled, ownerId, adminIds, memberIds, createdAt, updatedAt }
+// - /circles/{circleId}: server-managed circle root { name, ownerId, adminIds, memberIds, createdAt, updatedAt } (legacy inviteCode/inviteEnabled migrated to adminSecrets/invite)
 // - /circleInvites/{inviteCode}: server-only invite lookup { circleId, enabled, createdAt }
+// - /circles/{circleId}/adminSecrets/{secretId}: server-managed admin-only secrets (e.g. invite: { inviteCode, inviteEnabled, updatedAt })
 // - /circles/{circleId}/members/{memberUid}: non-PII display profile { uid, circleId, nickname, avatarEmoji, avatarColor, role, isRemoved, joinedAt, lastSeenAt }
 // - /circles/{circleId}/availabilities/{availId}: { circleId, memberId, kind, startDate, endDate, weekdays, timeHint, note, createdAt, updatedAt }
-// - /circles/{circleId}/events/{eventId}: { circleId, creatorId, title, category, timeMode, startAt, endAt, recurrenceFreq, recurrenceWeekday, recurrenceTime, recurrenceDurationMins, candidateSlots, selectedSlotId, location, description, editPolicy, isLocked, isPinned, aaEnabled, aaLocked, status, createdAt, updatedAt }
+// - /circles/{circleId}/events/{eventId}: { circleId, creatorId, title, category, timeMode, startAt, endAt, recurrenceFreq, recurrenceWeekday, recurrenceTime, recurrenceDurationMins, candidateSlots, selectedSlotId, location, description, editPolicy, isLocked, isPinned, aaEnabled, aaLocked, status, createdAt, updatedAt, optional: carpoolEnabled, checklistEnabled, lastEditedAt, lastEditedBy, lastEditSummary, lastLogId }
 // - /circles/{circleId}/pollVotes/{voteId}: ID=${eventId}_${memberId} { circleId, eventId, memberId, slotIds, updatedAt }
-// - /circles/{circleId}/rsvps/{rsvpId}: ID=${eventId}_${occurrenceKey}_${memberId} { circleId, eventId, occurrenceKey, memberId, response, arrivalMode, lateTime, leaveTime, plusOnes, note, createdAt, updatedAt }
+// - /circles/{circleId}/rsvps/{rsvpId}: ID=${eventId}_${occurrenceKey}_${memberId} { circleId, eventId, occurrenceKey, memberId, response, arrivalMode, lateTime, leaveTime, plusOnes, note, createdAt, updatedAt, optional: lastLogId }
 // - /circles/{circleId}/carpools/{carpoolId}: { circleId, eventId, occurrenceKey, driverId, type, routeInfo, departTime, totalSeats, note, passengers, createdAt, updatedAt }
-// - /circles/{circleId}/checklist/{itemId}: { circleId, eventId, occurrenceKey, createdBy, category, title, ownerMemberId, isDone, createdAt, updatedAt }
+// - /circles/{circleId}/checklist/{itemId}: { circleId, eventId, occurrenceKey, createdBy, category, title, ownerMemberId, isDone, createdAt, updatedAt, optional: lastLogId }
 // - /circles/{circleId}/expenses/{expenseId}: server-written AA bill item (Admin SDK validated)
 // - /circles/{circleId}/settlements/{settlementId}: server-written AA transfer confirmation (Admin SDK validated)
 // - /circles/{circleId}/comments/{commentId}: { circleId, eventId, occurrenceKey, authorId, content, createdAt, updatedAt }
-// - /circles/{circleId}/activityLogs/{logId}: { circleId, eventId, actorMemberId, actionType, summary, createdAt }
+// - /circles/{circleId}/activityLogs/{logId}: { circleId, eventId, actorMemberId, actionType, summary, createdAt, optional: targetId }
 //
 // Access Matrix:
 // - circleInvites: deny all client reads/writes (Admin SDK only)
-// - circles: get/list for active memberIds; deny all client writes (Admin SDK only)
-// - members: read for circle members; update own non-privileged profile fields (nickname, avatarEmoji, avatarColor, lastSeenAt); create/delete server-only
-// - availabilities: read for circle members; create own; update own; delete own or circle admin
-// - events: read for circle members; create own (isPinned forced false unless admin; isLocked/aaLocked false; status active; selectedSlotId ''); update by admin (all mutable fields), creator (all except isPinned), or circle member (unlocked active all_members co-edit or enabling aaEnabled on active unlocked event); delete by creator or admin
-// - pollVotes: read for circle members; create own with deterministic ID; update own; delete own or circle admin
-// - rsvps: read for circle members; create own with deterministic ID; update own; delete own or circle admin
-// - carpools: read for circle members; create own with empty passengers & valid type/totalSeats; update by driver (cannot shrink totalSeats with passengers); delete by driver or admin (passengers immutable on client, mutated via Admin SDK transaction)
-// - checklist: read for circle members; create own (unassigned or self-claimed, isDone == false); update by creator/admin (full, preserving existing owner even if removed), current owner (ownerMemberId/isDone/updatedAt), or unassigned self-claim (ownerMemberId/isDone/updatedAt); delete by creator or admin
-// - expenses: read for circle members; deny all client writes (Admin SDK validated)
-// - settlements: read for circle members; deny all client writes (Admin SDK transactional state machine)
-// - comments: read for circle members; create own; update own; delete own or admin
-// - activityLogs: read for circle members; create own append-only with client-only allowlisted actionType, eventExists for event-scoped actions, and createdAt == request.time; update/delete denied
+// - circles: get/list for active memberIds (no invite secret stored on root); deny all client writes (Admin SDK only)
+// - adminSecrets: get/list for circle admins only (owner/co_admin in memberIds & adminIds); deny all client writes (Admin SDK only)
+// - members: read for circle members; update own non-privileged profile fields (nickname, avatarEmoji, avatarColor, lastSeenAt == request.time); create/delete server-only
+// - availabilities: read for circle members; create own atomically with new deterministic activityLog (!exists & existsAfter, leap-year calendar dates, int weekdays, request.time); update denied (unused); delete own or circle admin
+// - events: read for circle members; create own atomically with new deterministic activityLog (carpoolEnabled & checklistEnabled required, polling candidateSlots >= 2 unique IDs with HH:mm times, selectedSlotId '', valid startAt/endAt/recurrenceTime, isPinned false unless admin, isLocked/aaLocked false, status active, no lastEdited*/lastLogId, request.time); update requires request.time, reverse-checked new lastLogId coupled to activityLog (except admin-only pin-only), no deleting carpoolEnabled/checklistEnabled, aaLocked protected (except admin), template-validated deduplicated lastEditSummary iff core/module fields change, creator restricted to restore-only on archived events, all_members co-edit active unlocked polling-only when selectedSlotId=='', quick AA enable pins summary; delete by creator or admin
+// - pollVotes: read for circle members; create/update own on active unlocked polling events (slotIds <= 8 all valid candidate slot IDs, updatedAt == request.time); delete by admin or own on active unlocked events
+// - rsvps: read for circle members; create own (matching occurrenceKey) / update own on active events atomically with reverse-checked new lastLogId + activityLog (cant forces full/empty/0, valid optional HH:mm times matching arrivalMode, request.time); delete by admin only
+// - carpools: read for circle members; create (matching occurrenceKey) atomically with new deterministic activityLog on active carpoolEnabled events (empty passengers, request.time); update denied (seat claims via Admin SDK); delete by admin or driver on active event with 0 passengers
+// - checklist: read for circle members; create (matching occurrenceKey) atomically with new deterministic activityLog on active checklistEnabled events (isDone == false, request.time); update on active checklistEnabled events (or admin) with immutable title/category, reverse-checked lastLogId required iff ownerMemberId changes, request.time, unassigned items always isDone == false, restricted to admin / owner / self-claim unassigned; delete by admin or creator on active unclaimed/own items
+// - expenses: read for circle members; deny all client writes (Admin SDK transaction validated)
+// - settlements: read for circle members; deny all client writes (Admin SDK transactional state machine with server-computed transfer verification)
+// - comments: read for circle members; create (matching occurrenceKey) on active events (request.time); update denied (unused); delete by admin or author on active events
+// - activityLogs: read for circle members; create own append-only strictly 1:1 coupled via writeBatch (lastLogId / reserved deterministic ID, !exists before, existsAfter/getAfter + request.time) with exact field-diff and template summary verification for all 12 actionTypes; update/delete denied
 
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -53,19 +55,55 @@ service cloud.firestore {
     function isCircleAdmin(circleId) {
       return isAuthenticated()
         && exists(circlePath(circleId))
+        && request.auth.uid in circleData(circleId).memberIds
         && request.auth.uid in circleData(circleId).adminIds;
+    }
+
+    function isValidDocId(val) {
+      return val is string
+        && val.size() >= 1
+        && val.size() <= 128
+        && val != '.'
+        && val != '..'
+        && val.matches('^[^/]+$');
     }
 
     function eventPath(circleId, eventId) {
       return /databases/$(database)/documents/circles/$(circleId)/events/$(eventId);
     }
 
+    function availPath(circleId, availId) {
+      return /databases/$(database)/documents/circles/$(circleId)/availabilities/$(availId);
+    }
+
+    function rsvpPath(circleId, rsvpId) {
+      return /databases/$(database)/documents/circles/$(circleId)/rsvps/$(rsvpId);
+    }
+
+    function carpoolPath(circleId, carpoolId) {
+      return /databases/$(database)/documents/circles/$(circleId)/carpools/$(carpoolId);
+    }
+
+    function checklistPath(circleId, itemId) {
+      return /databases/$(database)/documents/circles/$(circleId)/checklist/$(itemId);
+    }
+
+    function activityLogPath(circleId, logId) {
+      return /databases/$(database)/documents/circles/$(circleId)/activityLogs/$(logId);
+    }
+
     function eventExists(circleId, eventId) {
-      return eventId is string
-        && eventId.size() >= 1
-        && eventId.size() <= 128
-        && eventId.matches('^[^/]+$')
+      return isValidDocId(eventId)
         && exists(eventPath(circleId, eventId));
+    }
+
+    function eventData(circleId, eventId) {
+      return get(eventPath(circleId, eventId)).data;
+    }
+
+    function isActiveEvent(circleId, eventId) {
+      return eventExists(circleId, eventId)
+        && eventData(circleId, eventId).status == 'active';
     }
 
     function areImmutableFieldsUnchanged(fields) {
@@ -73,11 +111,36 @@ service cloud.firestore {
     }
 
     function isDateStr(val) {
-      return val is string && val.size() == 10 && val.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+      return val is string
+        && val.size() == 10
+        && (
+          val.matches('^[0-9]{4}-((0[13578]|1[02])-(0[1-9]|[12][0-9]|3[01])|(0[469]|11)-(0[1-9]|[12][0-9]|30)|02-(0[1-9]|1[0-9]|2[0-8]))$')
+          || val.matches('^([0-9]{2}(0[48]|[2468][048]|[13579][26])|(0[48]|[2468][048]|[13579][26])00)-02-29$')
+        );
+    }
+
+    function isTimeStr(val) {
+      return val is string
+        && val.size() == 5
+        && val.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$');
+    }
+
+    function isDateTimeStr(val) {
+      return val is string
+        && val.size() == 16
+        && (
+          val.matches('^[0-9]{4}-((0[13578]|1[02])-(0[1-9]|[12][0-9]|3[01])|(0[469]|11)-(0[1-9]|[12][0-9]|30)|02-(0[1-9]|1[0-9]|2[0-8]))T([01][0-9]|2[0-3]):[0-5][0-9]$')
+          || val.matches('^([0-9]{2}(0[48]|[2468][048]|[13579][26])|(0[48]|[2468][048]|[13579][26])00)-02-29T([01][0-9]|2[0-3]):[0-5][0-9]$')
+        );
     }
 
     function isValidOccurrenceKey(val) {
-      return val is string && val.matches('^(once|[0-9]{4}-[0-9]{2}-[0-9]{2})$');
+      return val is string && (val == 'once' || isDateStr(val));
+    }
+
+    function isValidEventOccurrence(circleId, eventId, occKey) {
+      return (eventData(circleId, eventId).timeMode == 'recurring' && isDateStr(occKey))
+        || (eventData(circleId, eventId).timeMode != 'recurring' && occKey == 'once');
     }
 
     function isHexColor(val) {
@@ -88,19 +151,90 @@ service cloud.firestore {
       return val is string && val.size() >= 1 && val.size() <= maxLen && val.trim().size() >= 1;
     }
 
+    function isValidEditSummary(val) {
+      return val is string
+        && val.size() <= 160
+        && val.matches('^(修改了 (标题|主题标签|活动时间|共编权限|候选日期|集合地点|活动说明|筹备模块配置)(、(标题|主题标签|活动时间|共编权限|候选日期|集合地点|活动说明|筹备模块配置)){0,7}|(开启了|隐藏了)「(顺路拼车|物资分工|AA 账单)」模块|敲定日期为 [0-9]{4}-[0-9]{2}-[0-9]{2}（([01][0-9]|2[0-3]):[0-5][0-9]-([01][0-9]|2[0-3]):[0-5][0-9]）并锁定时间)$')
+        && !val.matches('.*(标题.*标题|主题标签.*主题标签|活动时间.*活动时间|共编权限.*共编权限|候选日期.*候选日期|集合地点.*集合地点|活动说明.*活动说明|筹备模块配置.*筹备模块配置).*');
+    }
+
+    function matchesRsvpSummary(summary, label, plusOnes) {
+      return (plusOnes == 0 && summary == '更新报名为「' + label + '」')
+        || (plusOnes == 1 && summary == '更新报名为「' + label + ' +1」')
+        || (plusOnes == 2 && summary == '更新报名为「' + label + ' +2」')
+        || (plusOnes == 3 && summary == '更新报名为「' + label + ' +3」')
+        || (plusOnes == 4 && summary == '更新报名为「' + label + ' +4」')
+        || (plusOnes == 5 && summary == '更新报名为「' + label + ' +5」')
+        || (plusOnes == 6 && summary == '更新报名为「' + label + ' +6」')
+        || (plusOnes == 7 && summary == '更新报名为「' + label + ' +7」')
+        || (plusOnes == 8 && summary == '更新报名为「' + label + ' +8」')
+        || (plusOnes == 9 && summary == '更新报名为「' + label + ' +9」')
+        || (plusOnes == 10 && summary == '更新报名为「' + label + ' +10」');
+    }
+
     function isValidSlot(s) {
       return s is map
         && s.keys().hasAll(['id', 'date', 'startTime', 'endTime', 'label'])
         && s.keys().hasOnly(['id', 'date', 'startTime', 'endTime', 'label'])
         && s.id is string && s.id.size() >= 1 && s.id.size() <= 60
         && isDateStr(s.date)
-        && s.startTime is string && s.startTime.size() <= 20
-        && s.endTime is string && s.endTime.size() <= 20
+        && isTimeStr(s.startTime)
+        && isTimeStr(s.endTime)
         && s.label is string && s.label.size() <= 80;
     }
 
     function isValidSlotId(v) {
       return v is string && v.size() >= 1 && v.size() <= 60;
+    }
+
+    function hasSlotId(slots, id) {
+      return (slots.size() > 0 && slots[0].id == id)
+        || (slots.size() > 1 && slots[1].id == id)
+        || (slots.size() > 2 && slots[2].id == id)
+        || (slots.size() > 3 && slots[3].id == id)
+        || (slots.size() > 4 && slots[4].id == id)
+        || (slots.size() > 5 && slots[5].id == id)
+        || (slots.size() > 6 && slots[6].id == id)
+        || (slots.size() > 7 && slots[7].id == id);
+    }
+
+    function isMatchingFinalizedSlot(s, slotId, startAt, endAt, summary) {
+      return s.id == slotId
+        && startAt == s.date + 'T' + s.startTime
+        && endAt == s.date + 'T' + s.endTime
+        && summary == '敲定日期为 ' + s.date + '（' + s.startTime + '-' + s.endTime + '）并锁定时间';
+    }
+
+    function matchesAnyFinalizedSlot(slots, slotId, startAt, endAt, summary) {
+      return (slots.size() > 0 && isMatchingFinalizedSlot(slots[0], slotId, startAt, endAt, summary))
+        || (slots.size() > 1 && isMatchingFinalizedSlot(slots[1], slotId, startAt, endAt, summary))
+        || (slots.size() > 2 && isMatchingFinalizedSlot(slots[2], slotId, startAt, endAt, summary))
+        || (slots.size() > 3 && isMatchingFinalizedSlot(slots[3], slotId, startAt, endAt, summary))
+        || (slots.size() > 4 && isMatchingFinalizedSlot(slots[4], slotId, startAt, endAt, summary))
+        || (slots.size() > 5 && isMatchingFinalizedSlot(slots[5], slotId, startAt, endAt, summary))
+        || (slots.size() > 6 && isMatchingFinalizedSlot(slots[6], slotId, startAt, endAt, summary))
+        || (slots.size() > 7 && isMatchingFinalizedSlot(slots[7], slotId, startAt, endAt, summary));
+    }
+
+    function hasUniqueSlotIds(slots) {
+      return (slots.size() < 2 || slots[0].id != slots[1].id)
+        && (slots.size() < 3 || (slots[0].id != slots[2].id && slots[1].id != slots[2].id))
+        && (slots.size() < 4 || (slots[0].id != slots[3].id && slots[1].id != slots[3].id && slots[2].id != slots[3].id))
+        && (slots.size() < 5 || (slots[0].id != slots[4].id && slots[1].id != slots[4].id && slots[2].id != slots[4].id && slots[3].id != slots[4].id))
+        && (slots.size() < 6 || (slots[0].id != slots[5].id && slots[1].id != slots[5].id && slots[2].id != slots[5].id && slots[3].id != slots[5].id && slots[4].id != slots[5].id))
+        && (slots.size() < 7 || (slots[0].id != slots[6].id && slots[1].id != slots[6].id && slots[2].id != slots[6].id && slots[3].id != slots[6].id && slots[4].id != slots[6].id && slots[5].id != slots[6].id))
+        && (slots.size() < 8 || (slots[0].id != slots[7].id && slots[1].id != slots[7].id && slots[2].id != slots[7].id && slots[3].id != slots[7].id && slots[4].id != slots[7].id && slots[5].id != slots[7].id && slots[6].id != slots[7].id));
+    }
+
+    function allVoteSlotsValid(slotIds, slots) {
+      return (slotIds.size() < 1 || hasSlotId(slots, slotIds[0]))
+        && (slotIds.size() < 2 || hasSlotId(slots, slotIds[1]))
+        && (slotIds.size() < 3 || hasSlotId(slots, slotIds[2]))
+        && (slotIds.size() < 4 || hasSlotId(slots, slotIds[3]))
+        && (slotIds.size() < 5 || hasSlotId(slots, slotIds[4]))
+        && (slotIds.size() < 6 || hasSlotId(slots, slotIds[5]))
+        && (slotIds.size() < 7 || hasSlotId(slots, slotIds[6]))
+        && (slotIds.size() < 8 || hasSlotId(slots, slotIds[7]));
     }
 
     function isValidMember(data) {
@@ -128,6 +262,13 @@ service cloud.firestore {
         && data.startDate <= data.endDate
         && data.weekdays is list && data.weekdays.size() <= 7
         && data.weekdays.hasOnly([0, 1, 2, 3, 4, 5, 6])
+        && (data.weekdays.size() < 1 || data.weekdays[0] is int)
+        && (data.weekdays.size() < 2 || data.weekdays[1] is int)
+        && (data.weekdays.size() < 3 || data.weekdays[2] is int)
+        && (data.weekdays.size() < 4 || data.weekdays[3] is int)
+        && (data.weekdays.size() < 5 || data.weekdays[4] is int)
+        && (data.weekdays.size() < 6 || data.weekdays[5] is int)
+        && (data.weekdays.size() < 7 || data.weekdays[6] is int)
         && data.weekdays.toSet().size() == data.weekdays.size()
         && ((data.kind == 'single' && data.weekdays.size() == 0) || (data.kind == 'recurring' && data.weekdays.size() >= 1))
         && data.timeHint is string && data.timeHint.size() <= 40
@@ -150,7 +291,9 @@ service cloud.firestore {
           'startAt', 'endAt', 'recurrenceFreq', 'recurrenceWeekday',
           'recurrenceTime', 'recurrenceDurationMins', 'candidateSlots',
           'selectedSlotId', 'location', 'description', 'editPolicy',
-          'isLocked', 'isPinned', 'aaEnabled', 'aaLocked', 'status',
+          'isLocked', 'isPinned', 'carpoolEnabled', 'checklistEnabled',
+          'aaEnabled', 'aaLocked', 'status',
+          'lastEditedAt', 'lastEditedBy', 'lastEditSummary', 'lastLogId',
           'createdAt', 'updatedAt'
         ])
         && data.circleId is string && data.circleId.size() >= 1 && data.circleId.size() <= 128
@@ -158,11 +301,13 @@ service cloud.firestore {
         && isNonBlank(data.title, 80)
         && data.category in ['newyear', 'ski', 'game', 'dinner', 'other']
         && data.timeMode in ['single', 'recurring', 'polling']
-        && data.startAt is string && data.startAt.size() <= 40
-        && data.endAt is string && data.endAt.size() <= 40
+        && data.startAt is string && (data.startAt == '' || isDateTimeStr(data.startAt))
+        && data.endAt is string && (data.endAt == '' || isDateTimeStr(data.endAt))
+        && (data.timeMode != 'single' || (data.startAt != '' && (data.endAt == '' || data.startAt <= data.endAt)))
         && data.recurrenceFreq in ['none', 'weekly', 'biweekly']
+        && ((data.timeMode == 'recurring' && data.recurrenceFreq in ['weekly', 'biweekly']) || (data.timeMode != 'recurring' && data.recurrenceFreq == 'none'))
         && data.recurrenceWeekday is int && data.recurrenceWeekday >= 0 && data.recurrenceWeekday <= 6
-        && data.recurrenceTime is string && data.recurrenceTime.size() <= 20
+        && isTimeStr(data.recurrenceTime)
         && data.recurrenceDurationMins is int && data.recurrenceDurationMins >= 15 && data.recurrenceDurationMins <= 1440
         && data.candidateSlots is list && data.candidateSlots.size() <= 8
         && (data.candidateSlots.size() < 1 || isValidSlot(data.candidateSlots[0]))
@@ -173,15 +318,24 @@ service cloud.firestore {
         && (data.candidateSlots.size() < 6 || isValidSlot(data.candidateSlots[5]))
         && (data.candidateSlots.size() < 7 || isValidSlot(data.candidateSlots[6]))
         && (data.candidateSlots.size() < 8 || isValidSlot(data.candidateSlots[7]))
+        && ((data.timeMode == 'polling' && data.candidateSlots.size() >= 2) || (data.timeMode != 'polling' && data.candidateSlots.size() == 0))
+        && hasUniqueSlotIds(data.candidateSlots)
         && data.selectedSlotId is string && data.selectedSlotId.size() <= 60
+        && (data.selectedSlotId == '' || (data.timeMode == 'polling' && hasSlotId(data.candidateSlots, data.selectedSlotId)))
         && data.location is string && data.location.size() <= 160
         && data.description is string && data.description.size() <= 2000
         && data.editPolicy in ['all_members', 'host_admin_only']
         && data.isLocked is bool
         && data.isPinned is bool
+        && (!('carpoolEnabled' in data) || data.carpoolEnabled is bool)
+        && (!('checklistEnabled' in data) || data.checklistEnabled is bool)
         && data.aaEnabled is bool
         && data.aaLocked is bool
         && data.status in ['active', 'archived']
+        && (!('lastEditedAt' in data) || data.lastEditedAt is timestamp)
+        && (!('lastEditedBy' in data) || (data.lastEditedBy is string && data.lastEditedBy.size() >= 1 && data.lastEditedBy.size() <= 128))
+        && (!('lastEditSummary' in data) || isValidEditSummary(data.lastEditSummary))
+        && (!('lastLogId' in data) || isValidDocId(data.lastLogId))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -192,7 +346,7 @@ service cloud.firestore {
         && data.circleId is string && data.circleId.size() >= 1 && data.circleId.size() <= 128
         && data.eventId is string && data.eventId.size() >= 1 && data.eventId.size() <= 128
         && data.memberId is string && data.memberId.size() >= 1 && data.memberId.size() <= 128
-        && data.slotIds is list && data.slotIds.size() <= 10
+        && data.slotIds is list && data.slotIds.size() <= 8
         && data.slotIds.toSet().size() == data.slotIds.size()
         && (data.slotIds.size() < 1 || isValidSlotId(data.slotIds[0]))
         && (data.slotIds.size() < 2 || isValidSlotId(data.slotIds[1]))
@@ -202,8 +356,6 @@ service cloud.firestore {
         && (data.slotIds.size() < 6 || isValidSlotId(data.slotIds[5]))
         && (data.slotIds.size() < 7 || isValidSlotId(data.slotIds[6]))
         && (data.slotIds.size() < 8 || isValidSlotId(data.slotIds[7]))
-        && (data.slotIds.size() < 9 || isValidSlotId(data.slotIds[8]))
-        && (data.slotIds.size() < 10 || isValidSlotId(data.slotIds[9]))
         && data.updatedAt is timestamp;
     }
 
@@ -216,7 +368,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'circleId', 'eventId', 'occurrenceKey', 'memberId',
           'response', 'arrivalMode', 'lateTime', 'leaveTime',
-          'plusOnes', 'note', 'createdAt', 'updatedAt'
+          'plusOnes', 'note', 'lastLogId', 'createdAt', 'updatedAt'
         ])
         && data.circleId is string && data.circleId.size() >= 1 && data.circleId.size() <= 128
         && data.eventId is string && data.eventId.size() >= 1 && data.eventId.size() <= 128
@@ -224,10 +376,14 @@ service cloud.firestore {
         && data.memberId is string && data.memberId.size() >= 1 && data.memberId.size() <= 128
         && data.response in ['going', 'maybe', 'cant']
         && data.arrivalMode in ['full', 'late', 'early_leave', 'both']
-        && data.lateTime is string && data.lateTime.size() <= 20
-        && data.leaveTime is string && data.leaveTime.size() <= 20
+        && data.lateTime is string && (data.lateTime == '' || isTimeStr(data.lateTime))
+        && data.leaveTime is string && (data.leaveTime == '' || isTimeStr(data.leaveTime))
+        && (data.arrivalMode in ['late', 'both'] || data.lateTime == '')
+        && (data.arrivalMode in ['early_leave', 'both'] || data.leaveTime == '')
         && data.plusOnes is int && data.plusOnes >= 0 && data.plusOnes <= 10
+        && (data.response != 'cant' || (data.plusOnes == 0 && data.arrivalMode == 'full' && data.lateTime == '' && data.leaveTime == ''))
         && data.note is string && data.note.size() <= 200
+        && (!('lastLogId' in data) || isValidDocId(data.lastLogId))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -265,7 +421,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'circleId', 'eventId', 'occurrenceKey', 'createdBy',
-          'category', 'title', 'ownerMemberId', 'isDone', 'createdAt', 'updatedAt'
+          'category', 'title', 'ownerMemberId', 'isDone', 'lastLogId', 'createdAt', 'updatedAt'
         ])
         && data.circleId is string && data.circleId.size() >= 1 && data.circleId.size() <= 128
         && data.eventId is string && data.eventId.size() >= 1 && data.eventId.size() <= 128
@@ -275,6 +431,8 @@ service cloud.firestore {
         && isNonBlank(data.title, 120)
         && data.ownerMemberId is string && data.ownerMemberId.size() <= 128
         && data.isDone is bool
+        && (data.ownerMemberId != '' || data.isDone == false)
+        && (!('lastLogId' in data) || isValidDocId(data.lastLogId))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -293,7 +451,7 @@ service cloud.firestore {
 
     function isValidActivityLog(data) {
       return data.keys().hasAll(['circleId', 'eventId', 'actorMemberId', 'actionType', 'summary', 'createdAt'])
-        && data.keys().hasOnly(['circleId', 'eventId', 'actorMemberId', 'actionType', 'summary', 'createdAt'])
+        && data.keys().hasOnly(['circleId', 'eventId', 'actorMemberId', 'actionType', 'summary', 'targetId', 'createdAt'])
         && data.circleId is string && data.circleId.size() >= 1 && data.circleId.size() <= 128
         && data.eventId is string && data.eventId.size() <= 128
         && data.actorMemberId is string && data.actorMemberId.size() >= 1 && data.actorMemberId.size() <= 128
@@ -303,6 +461,7 @@ service cloud.firestore {
           'checklist_added', 'checklist_claim', 'aa_enabled', 'aa_lock'
         ]
         && isNonBlank(data.summary, 300)
+        && (!('targetId' in data) || isValidDocId(data.targetId))
         && data.createdAt is timestamp;
     }
 
@@ -314,6 +473,11 @@ service cloud.firestore {
       allow get, list: if isAuthenticated() && request.auth.uid in resource.data.memberIds;
       allow write: if false;
 
+      match /adminSecrets/{secretId} {
+        allow get, list: if isCircleAdmin(circleId);
+        allow write: if false;
+      }
+
       match /members/{memberUid} {
         allow get, list: if isCircleMember(circleId);
         allow create, delete: if false;
@@ -321,7 +485,8 @@ service cloud.firestore {
           && request.auth.uid == memberUid
           && isValidMember(request.resource.data)
           && areImmutableFieldsUnchanged(['uid', 'circleId', 'role', 'isRemoved', 'joinedAt'])
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['nickname', 'avatarEmoji', 'avatarColor', 'lastSeenAt']);
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['nickname', 'avatarEmoji', 'avatarColor', 'lastSeenAt'])
+          && request.resource.data.lastSeenAt == request.time;
       }
 
       match /availabilities/{availId} {
@@ -329,47 +494,145 @@ service cloud.firestore {
         allow create: if isCircleMember(circleId)
           && isValidAvailability(request.resource.data)
           && request.resource.data.circleId == circleId
-          && request.resource.data.memberId == request.auth.uid;
-        allow update: if isCircleMember(circleId)
-          && isValidAvailability(request.resource.data)
-          && areImmutableFieldsUnchanged(['circleId', 'memberId', 'createdAt'])
-          && resource.data.memberId == request.auth.uid;
+          && request.resource.data.memberId == request.auth.uid
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.updatedAt == request.time
+          && !exists(activityLogPath(circleId, 'availability_added_' + availId))
+          && existsAfter(activityLogPath(circleId, 'availability_added_' + availId));
+        allow update: if false;
         allow delete: if isCircleMember(circleId)
           && (resource.data.memberId == request.auth.uid || isCircleAdmin(circleId));
       }
 
       match /events/{eventId} {
+        function hasValidEditStamp(data) {
+          return 'lastEditedAt' in data
+            && 'lastEditedBy' in data
+            && 'lastEditSummary' in data
+            && data.lastEditedBy == request.auth.uid
+            && data.lastEditedAt == request.time
+            && isValidEditSummary(data.lastEditSummary);
+        }
+
+        function affectsEventCoreFields() {
+          return request.resource.data.diff(resource.data).affectedKeys().hasAny([
+            'title', 'category', 'timeMode', 'startAt', 'endAt',
+            'recurrenceFreq', 'recurrenceWeekday', 'recurrenceTime',
+            'recurrenceDurationMins', 'candidateSlots', 'selectedSlotId',
+            'location', 'description', 'editPolicy',
+            'carpoolEnabled', 'checklistEnabled', 'aaEnabled'
+          ]);
+        }
+
         allow get, list: if isCircleMember(circleId);
         allow create: if isCircleMember(circleId)
           && isValidEvent(request.resource.data)
           && request.resource.data.circleId == circleId
           && request.resource.data.creatorId == request.auth.uid
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.updatedAt == request.time
+          && 'carpoolEnabled' in request.resource.data
+          && 'checklistEnabled' in request.resource.data
           && (request.resource.data.isPinned == false || isCircleAdmin(circleId))
           && request.resource.data.isLocked == false
           && request.resource.data.aaLocked == false
           && request.resource.data.status == 'active'
-          && request.resource.data.selectedSlotId == '';
+          && request.resource.data.selectedSlotId == ''
+          && !('lastEditedAt' in request.resource.data)
+          && !('lastEditedBy' in request.resource.data)
+          && !('lastEditSummary' in request.resource.data)
+          && !('lastLogId' in request.resource.data)
+          && !exists(activityLogPath(circleId, 'event_created_' + eventId))
+          && existsAfter(activityLogPath(circleId, 'event_created_' + eventId));
         allow update: if isCircleMember(circleId)
           && isValidEvent(request.resource.data)
           && areImmutableFieldsUnchanged(['circleId', 'creatorId', 'createdAt'])
+          && request.resource.data.updatedAt == request.time
+          && (!('carpoolEnabled' in resource.data) || 'carpoolEnabled' in request.resource.data)
+          && (!('checklistEnabled' in resource.data) || 'checklistEnabled' in request.resource.data)
+          && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['aaEnabled']) || resource.data.aaLocked == false || isCircleAdmin(circleId))
+          && (
+            (
+              isCircleAdmin(circleId)
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isPinned', 'updatedAt'])
+            )
+            || (
+              !request.resource.data.diff(resource.data).affectedKeys().hasAny(['isPinned'])
+              && 'lastLogId' in request.resource.data
+              && request.resource.data.lastLogId != resource.data.get('lastLogId', '')
+              && !exists(activityLogPath(circleId, request.resource.data.lastLogId))
+              && existsAfter(activityLogPath(circleId, request.resource.data.lastLogId))
+              && getAfter(activityLogPath(circleId, request.resource.data.lastLogId)).data.eventId == eventId
+              && getAfter(activityLogPath(circleId, request.resource.data.lastLogId)).data.actorMemberId == request.auth.uid
+              && getAfter(activityLogPath(circleId, request.resource.data.lastLogId)).data.createdAt == request.time
+              && (
+                (
+                  !affectsEventCoreFields()
+                  && getAfter(activityLogPath(circleId, request.resource.data.lastLogId)).data.actionType in ['event_lock', 'event_archive', 'aa_lock']
+                )
+                || (
+                  affectsEventCoreFields()
+                  && getAfter(activityLogPath(circleId, request.resource.data.lastLogId)).data.actionType in ['event_updated', 'event_locked', 'aa_enabled']
+                  && getAfter(activityLogPath(circleId, request.resource.data.lastLogId)).data.summary == request.resource.data.lastEditSummary
+                )
+              )
+            )
+          )
+          && (
+            (
+              !affectsEventCoreFields()
+              && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['lastEditedAt', 'lastEditedBy', 'lastEditSummary'])
+            )
+            || (affectsEventCoreFields() && hasValidEditStamp(request.resource.data))
+          )
           && (
             isCircleAdmin(circleId)
             || (
               resource.data.creatorId == request.auth.uid
               && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['isPinned'])
+              && (
+                resource.data.status == 'active'
+                || (
+                  request.resource.data.status == 'active'
+                  && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'lastLogId', 'updatedAt'])
+                )
+              )
             )
             || (
               resource.data.status == 'active'
               && resource.data.editPolicy == 'all_members'
               && resource.data.isLocked == false
-              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['title', 'category', 'location', 'description', 'candidateSlots', 'updatedAt'])
+              && request.resource.data.diff(resource.data).affectedKeys().hasAny([
+                'title', 'category', 'location', 'description', 'candidateSlots',
+                'carpoolEnabled', 'checklistEnabled', 'aaEnabled'
+              ])
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                'title', 'category', 'location', 'description', 'candidateSlots',
+                'carpoolEnabled', 'checklistEnabled', 'aaEnabled',
+                'lastEditedAt', 'lastEditedBy', 'lastEditSummary', 'lastLogId', 'updatedAt'
+              ])
+              && (
+                !request.resource.data.diff(resource.data).affectedKeys().hasAny(['candidateSlots'])
+                || (
+                  resource.data.timeMode == 'polling'
+                  && resource.data.selectedSlotId == ''
+                  && request.resource.data.candidateSlots.size() >= 2
+                )
+              )
+              && (
+                !request.resource.data.diff(resource.data).affectedKeys().hasAny(['aaEnabled'])
+                || resource.data.aaLocked == false
+              )
             )
             || (
               resource.data.status == 'active'
               && resource.data.aaLocked == false
               && resource.data.aaEnabled == false
               && request.resource.data.aaEnabled == true
-              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['aaEnabled', 'updatedAt'])
+              && request.resource.data.lastEditSummary == '开启了「AA 账单」模块'
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                'aaEnabled', 'lastEditedAt', 'lastEditedBy', 'lastEditSummary', 'lastLogId', 'updatedAt'
+              ])
             )
           );
         allow delete: if isCircleMember(circleId)
@@ -383,13 +646,29 @@ service cloud.firestore {
           && request.resource.data.circleId == circleId
           && request.resource.data.memberId == request.auth.uid
           && voteId == request.resource.data.eventId + '_' + request.auth.uid
-          && eventExists(circleId, request.resource.data.eventId);
+          && request.resource.data.updatedAt == request.time
+          && isActiveEvent(circleId, request.resource.data.eventId)
+          && eventData(circleId, request.resource.data.eventId).timeMode == 'polling'
+          && eventData(circleId, request.resource.data.eventId).isLocked == false
+          && allVoteSlotsValid(request.resource.data.slotIds, eventData(circleId, request.resource.data.eventId).candidateSlots);
         allow update: if isCircleMember(circleId)
           && isValidPollVote(request.resource.data)
           && areImmutableFieldsUnchanged(['circleId', 'eventId', 'memberId'])
-          && resource.data.memberId == request.auth.uid;
+          && resource.data.memberId == request.auth.uid
+          && request.resource.data.updatedAt == request.time
+          && isActiveEvent(circleId, request.resource.data.eventId)
+          && eventData(circleId, request.resource.data.eventId).timeMode == 'polling'
+          && eventData(circleId, request.resource.data.eventId).isLocked == false
+          && allVoteSlotsValid(request.resource.data.slotIds, eventData(circleId, request.resource.data.eventId).candidateSlots);
         allow delete: if isCircleMember(circleId)
-          && (resource.data.memberId == request.auth.uid || isCircleAdmin(circleId));
+          && (
+            isCircleAdmin(circleId)
+            || (
+              resource.data.memberId == request.auth.uid
+              && isActiveEvent(circleId, resource.data.eventId)
+              && eventData(circleId, resource.data.eventId).isLocked == false
+            )
+          );
       }
 
       match /rsvps/{rsvpId} {
@@ -399,13 +678,37 @@ service cloud.firestore {
           && request.resource.data.circleId == circleId
           && request.resource.data.memberId == request.auth.uid
           && rsvpId == request.resource.data.eventId + '_' + request.resource.data.occurrenceKey + '_' + request.auth.uid
-          && eventExists(circleId, request.resource.data.eventId);
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.updatedAt == request.time
+          && isActiveEvent(circleId, request.resource.data.eventId)
+          && isValidEventOccurrence(circleId, request.resource.data.eventId, request.resource.data.occurrenceKey)
+          && 'lastLogId' in request.resource.data
+          && !exists(activityLogPath(circleId, request.resource.data.lastLogId))
+          && existsAfter(activityLogPath(circleId, request.resource.data.lastLogId))
+          && getAfter(activityLogPath(circleId, request.resource.data.lastLogId)).data.actionType == 'rsvp_updated'
+          && getAfter(activityLogPath(circleId, request.resource.data.lastLogId)).data.eventId == request.resource.data.eventId
+          && 'targetId' in getAfter(activityLogPath(circleId, request.resource.data.lastLogId)).data
+          && getAfter(activityLogPath(circleId, request.resource.data.lastLogId)).data.targetId == rsvpId
+          && getAfter(activityLogPath(circleId, request.resource.data.lastLogId)).data.actorMemberId == request.auth.uid
+          && getAfter(activityLogPath(circleId, request.resource.data.lastLogId)).data.createdAt == request.time;
         allow update: if isCircleMember(circleId)
           && isValidRsvp(request.resource.data)
           && areImmutableFieldsUnchanged(['circleId', 'eventId', 'occurrenceKey', 'memberId', 'createdAt'])
-          && resource.data.memberId == request.auth.uid;
+          && resource.data.memberId == request.auth.uid
+          && request.resource.data.updatedAt == request.time
+          && isActiveEvent(circleId, request.resource.data.eventId)
+          && 'lastLogId' in request.resource.data
+          && request.resource.data.lastLogId != resource.data.get('lastLogId', '')
+          && !exists(activityLogPath(circleId, request.resource.data.lastLogId))
+          && existsAfter(activityLogPath(circleId, request.resource.data.lastLogId))
+          && getAfter(activityLogPath(circleId, request.resource.data.lastLogId)).data.actionType == 'rsvp_updated'
+          && getAfter(activityLogPath(circleId, request.resource.data.lastLogId)).data.eventId == request.resource.data.eventId
+          && 'targetId' in getAfter(activityLogPath(circleId, request.resource.data.lastLogId)).data
+          && getAfter(activityLogPath(circleId, request.resource.data.lastLogId)).data.targetId == rsvpId
+          && getAfter(activityLogPath(circleId, request.resource.data.lastLogId)).data.actorMemberId == request.auth.uid
+          && getAfter(activityLogPath(circleId, request.resource.data.lastLogId)).data.createdAt == request.time;
         allow delete: if isCircleMember(circleId)
-          && (resource.data.memberId == request.auth.uid || isCircleAdmin(circleId));
+          && isCircleAdmin(circleId);
       }
 
       match /carpools/{carpoolId} {
@@ -415,15 +718,23 @@ service cloud.firestore {
           && request.resource.data.circleId == circleId
           && request.resource.data.driverId == request.auth.uid
           && request.resource.data.passengers.size() == 0
-          && eventExists(circleId, request.resource.data.eventId);
-        allow update: if isCircleMember(circleId)
-          && isValidCarpool(request.resource.data)
-          && areImmutableFieldsUnchanged(['circleId', 'eventId', 'occurrenceKey', 'driverId', 'passengers', 'createdAt'])
-          && (resource.data.passengers.size() == 0 || request.resource.data.type == resource.data.type)
-          && (resource.data.passengers.size() == 0 || request.resource.data.totalSeats >= resource.data.totalSeats)
-          && resource.data.driverId == request.auth.uid;
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.updatedAt == request.time
+          && isActiveEvent(circleId, request.resource.data.eventId)
+          && eventData(circleId, request.resource.data.eventId).get('carpoolEnabled', true) == true
+          && isValidEventOccurrence(circleId, request.resource.data.eventId, request.resource.data.occurrenceKey)
+          && !exists(activityLogPath(circleId, 'carpool_added_' + carpoolId))
+          && existsAfter(activityLogPath(circleId, 'carpool_added_' + carpoolId));
+        allow update: if false;
         allow delete: if isCircleMember(circleId)
-          && (resource.data.driverId == request.auth.uid || isCircleAdmin(circleId));
+          && (
+            isCircleAdmin(circleId)
+            || (
+              resource.data.driverId == request.auth.uid
+              && isActiveEvent(circleId, resource.data.eventId)
+              && resource.data.passengers.size() == 0
+            )
+          );
       }
 
       match /checklist/{itemId} {
@@ -434,27 +745,62 @@ service cloud.firestore {
           && request.resource.data.createdBy == request.auth.uid
           && (request.resource.data.ownerMemberId == '' || request.resource.data.ownerMemberId == request.auth.uid)
           && request.resource.data.isDone == false
-          && eventExists(circleId, request.resource.data.eventId);
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.updatedAt == request.time
+          && isActiveEvent(circleId, request.resource.data.eventId)
+          && eventData(circleId, request.resource.data.eventId).get('checklistEnabled', true) == true
+          && isValidEventOccurrence(circleId, request.resource.data.eventId, request.resource.data.occurrenceKey)
+          && !('lastLogId' in request.resource.data)
+          && !exists(activityLogPath(circleId, 'checklist_added_' + itemId))
+          && existsAfter(activityLogPath(circleId, 'checklist_added_' + itemId));
         allow update: if isCircleMember(circleId)
           && isValidChecklistItem(request.resource.data)
-          && areImmutableFieldsUnchanged(['circleId', 'eventId', 'occurrenceKey', 'createdBy', 'createdAt'])
+          && areImmutableFieldsUnchanged(['circleId', 'eventId', 'occurrenceKey', 'createdBy', 'category', 'title', 'createdAt'])
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['ownerMemberId', 'isDone', 'lastLogId', 'updatedAt'])
+          && request.resource.data.updatedAt == request.time
+          && (isActiveEvent(circleId, request.resource.data.eventId) || isCircleAdmin(circleId))
+          && (isCircleAdmin(circleId) || eventData(circleId, request.resource.data.eventId).get('checklistEnabled', true) == true)
           && (request.resource.data.ownerMemberId == '' || request.resource.data.ownerMemberId == resource.data.ownerMemberId || request.resource.data.ownerMemberId in circleData(circleId).memberIds)
           && (
-            resource.data.createdBy == request.auth.uid
-            || isCircleAdmin(circleId)
+            (
+              request.resource.data.ownerMemberId == resource.data.get('ownerMemberId', '')
+              && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['lastLogId'])
+            )
+            || (
+              request.resource.data.ownerMemberId != resource.data.get('ownerMemberId', '')
+              && 'lastLogId' in request.resource.data
+              && request.resource.data.lastLogId != resource.data.get('lastLogId', '')
+              && !exists(activityLogPath(circleId, request.resource.data.lastLogId))
+              && existsAfter(activityLogPath(circleId, request.resource.data.lastLogId))
+              && getAfter(activityLogPath(circleId, request.resource.data.lastLogId)).data.actionType == 'checklist_claim'
+              && getAfter(activityLogPath(circleId, request.resource.data.lastLogId)).data.eventId == request.resource.data.eventId
+              && 'targetId' in getAfter(activityLogPath(circleId, request.resource.data.lastLogId)).data
+              && getAfter(activityLogPath(circleId, request.resource.data.lastLogId)).data.targetId == itemId
+              && getAfter(activityLogPath(circleId, request.resource.data.lastLogId)).data.actorMemberId == request.auth.uid
+              && getAfter(activityLogPath(circleId, request.resource.data.lastLogId)).data.createdAt == request.time
+            )
+          )
+          && (
+            isCircleAdmin(circleId)
             || (
               resource.data.get('ownerMemberId', '') == request.auth.uid
-              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['ownerMemberId', 'isDone', 'updatedAt'])
               && (request.resource.data.ownerMemberId == '' || request.resource.data.ownerMemberId == request.auth.uid)
+              && (request.resource.data.ownerMemberId != '' || request.resource.data.isDone == false)
             )
             || (
               resource.data.get('ownerMemberId', '') == ''
               && request.resource.data.ownerMemberId == request.auth.uid
-              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['ownerMemberId', 'isDone', 'updatedAt'])
             )
           );
         allow delete: if isCircleMember(circleId)
-          && (resource.data.createdBy == request.auth.uid || isCircleAdmin(circleId));
+          && (
+            isCircleAdmin(circleId)
+            || (
+              resource.data.createdBy == request.auth.uid
+              && isActiveEvent(circleId, resource.data.eventId)
+              && (resource.data.get('ownerMemberId', '') == '' || resource.data.get('ownerMemberId', '') == request.auth.uid)
+            )
+          );
       }
 
       match /expenses/{expenseId} {
@@ -473,22 +819,333 @@ service cloud.firestore {
           && isValidComment(request.resource.data)
           && request.resource.data.circleId == circleId
           && request.resource.data.authorId == request.auth.uid
-          && eventExists(circleId, request.resource.data.eventId);
-        allow update: if isCircleMember(circleId)
-          && isValidComment(request.resource.data)
-          && areImmutableFieldsUnchanged(['circleId', 'eventId', 'occurrenceKey', 'authorId', 'createdAt'])
-          && resource.data.authorId == request.auth.uid;
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.updatedAt == request.time
+          && isActiveEvent(circleId, request.resource.data.eventId)
+          && isValidEventOccurrence(circleId, request.resource.data.eventId, request.resource.data.occurrenceKey);
+        allow update: if false;
         allow delete: if isCircleMember(circleId)
-          && (resource.data.authorId == request.auth.uid || isCircleAdmin(circleId));
+          && (
+            isCircleAdmin(circleId)
+            || (
+              resource.data.authorId == request.auth.uid
+              && isActiveEvent(circleId, resource.data.eventId)
+            )
+          );
       }
 
       match /activityLogs/{logId} {
+        function isAuthorizedActivityLog(circleId, logId, data) {
+          return (
+            data.actionType == 'availability_added'
+            && data.eventId == ''
+            && 'targetId' in data
+            && logId == 'availability_added_' + data.targetId
+            && !exists(availPath(circleId, data.targetId))
+            && existsAfter(availPath(circleId, data.targetId))
+            && getAfter(availPath(circleId, data.targetId)).data.memberId == request.auth.uid
+            && getAfter(availPath(circleId, data.targetId)).data.createdAt == request.time
+            && (
+              (
+                getAfter(availPath(circleId, data.targetId)).data.kind == 'single'
+                && getAfter(availPath(circleId, data.targetId)).data.startDate == getAfter(availPath(circleId, data.targetId)).data.endDate
+                && data.summary == '发布了 ' + getAfter(availPath(circleId, data.targetId)).data.startDate + ' 的休假/空闲'
+              )
+              || (
+                getAfter(availPath(circleId, data.targetId)).data.kind == 'single'
+                && getAfter(availPath(circleId, data.targetId)).data.startDate != getAfter(availPath(circleId, data.targetId)).data.endDate
+                && data.summary == '发布了 ' + getAfter(availPath(circleId, data.targetId)).data.startDate + '~' + getAfter(availPath(circleId, data.targetId)).data.endDate + ' 的休假/空闲'
+              )
+              || (
+                getAfter(availPath(circleId, data.targetId)).data.kind == 'recurring'
+                && data.summary == '发布了 ' + getAfter(availPath(circleId, data.targetId)).data.startDate + '~' + getAfter(availPath(circleId, data.targetId)).data.endDate + ' 的周期空闲'
+              )
+            )
+          )
+          || (
+            data.actionType == 'event_created'
+            && isValidDocId(data.eventId)
+            && !('targetId' in data)
+            && logId == 'event_created_' + data.eventId
+            && !exists(eventPath(circleId, data.eventId))
+            && existsAfter(eventPath(circleId, data.eventId))
+            && getAfter(eventPath(circleId, data.eventId)).data.creatorId == request.auth.uid
+            && getAfter(eventPath(circleId, data.eventId)).data.createdAt == request.time
+            && data.summary == '发起了新组局「' + getAfter(eventPath(circleId, data.eventId)).data.title + '」'
+          )
+          || (
+            data.actionType == 'event_updated'
+            && !logId.matches('^(availability_added|event_created|carpool_added|checklist_added)_.*$')
+            && isValidDocId(data.eventId)
+            && !('targetId' in data)
+            && exists(eventPath(circleId, data.eventId))
+            && existsAfter(eventPath(circleId, data.eventId))
+            && getAfter(eventPath(circleId, data.eventId)).data.updatedAt == request.time
+            && 'lastLogId' in getAfter(eventPath(circleId, data.eventId)).data
+            && getAfter(eventPath(circleId, data.eventId)).data.lastLogId == logId
+            && getAfter(eventPath(circleId, data.eventId)).data.lastLogId != eventData(circleId, data.eventId).get('lastLogId', '')
+            && 'lastEditedAt' in getAfter(eventPath(circleId, data.eventId)).data
+            && getAfter(eventPath(circleId, data.eventId)).data.lastEditedAt == request.time
+            && getAfter(eventPath(circleId, data.eventId)).data.lastEditedBy == request.auth.uid
+            && data.summary == getAfter(eventPath(circleId, data.eventId)).data.lastEditSummary
+            && getAfter(eventPath(circleId, data.eventId)).data.diff(eventData(circleId, data.eventId)).affectedKeys().hasOnly([
+              'title', 'category', 'timeMode', 'startAt', 'endAt',
+              'recurrenceFreq', 'recurrenceWeekday', 'recurrenceTime',
+              'recurrenceDurationMins', 'candidateSlots', 'selectedSlotId',
+              'location', 'description', 'editPolicy',
+              'carpoolEnabled', 'checklistEnabled', 'aaEnabled',
+              'lastEditedAt', 'lastEditedBy', 'lastEditSummary', 'lastLogId', 'updatedAt'
+            ])
+            && (
+              (
+                getAfter(eventPath(circleId, data.eventId)).data.diff(eventData(circleId, data.eventId)).affectedKeys().hasOnly([
+                  'carpoolEnabled', 'lastEditedAt', 'lastEditedBy', 'lastEditSummary', 'lastLogId', 'updatedAt'
+                ])
+                && (
+                  (getAfter(eventPath(circleId, data.eventId)).data.carpoolEnabled == true && data.summary == '开启了「顺路拼车」模块')
+                  || (getAfter(eventPath(circleId, data.eventId)).data.carpoolEnabled == false && data.summary == '隐藏了「顺路拼车」模块')
+                )
+              )
+              || (
+                getAfter(eventPath(circleId, data.eventId)).data.diff(eventData(circleId, data.eventId)).affectedKeys().hasOnly([
+                  'checklistEnabled', 'lastEditedAt', 'lastEditedBy', 'lastEditSummary', 'lastLogId', 'updatedAt'
+                ])
+                && (
+                  (getAfter(eventPath(circleId, data.eventId)).data.checklistEnabled == true && data.summary == '开启了「物资分工」模块')
+                  || (getAfter(eventPath(circleId, data.eventId)).data.checklistEnabled == false && data.summary == '隐藏了「物资分工」模块')
+                )
+              )
+              || (
+                getAfter(eventPath(circleId, data.eventId)).data.diff(eventData(circleId, data.eventId)).affectedKeys().hasOnly([
+                  'aaEnabled', 'lastEditedAt', 'lastEditedBy', 'lastEditSummary', 'lastLogId', 'updatedAt'
+                ])
+                && getAfter(eventPath(circleId, data.eventId)).data.aaEnabled == false
+                && data.summary == '隐藏了「AA 账单」模块'
+              )
+              || (
+                data.summary.matches('^修改了 .*$')
+                && getAfter(eventPath(circleId, data.eventId)).data.diff(eventData(circleId, data.eventId)).affectedKeys().hasAny(['title']) == data.summary.matches('^修改了 (.*、){0,1}标题(、.*){0,1}$')
+                && getAfter(eventPath(circleId, data.eventId)).data.diff(eventData(circleId, data.eventId)).affectedKeys().hasAny(['category']) == data.summary.matches('^修改了 (.*、){0,1}主题标签(、.*){0,1}$')
+                && getAfter(eventPath(circleId, data.eventId)).data.diff(eventData(circleId, data.eventId)).affectedKeys().hasAny([
+                  'timeMode', 'startAt', 'endAt', 'recurrenceFreq', 'recurrenceWeekday', 'recurrenceTime', 'recurrenceDurationMins', 'selectedSlotId'
+                ]) == data.summary.matches('^修改了 (.*、){0,1}活动时间(、.*){0,1}$')
+                && getAfter(eventPath(circleId, data.eventId)).data.diff(eventData(circleId, data.eventId)).affectedKeys().hasAny(['editPolicy']) == data.summary.matches('^修改了 (.*、){0,1}共编权限(、.*){0,1}$')
+                && (
+                  getAfter(eventPath(circleId, data.eventId)).data.timeMode == 'polling'
+                  && getAfter(eventPath(circleId, data.eventId)).data.diff(eventData(circleId, data.eventId)).affectedKeys().hasAny(['candidateSlots'])
+                ) == data.summary.matches('^修改了 (.*、){0,1}候选日期(、.*){0,1}$')
+                && getAfter(eventPath(circleId, data.eventId)).data.diff(eventData(circleId, data.eventId)).affectedKeys().hasAny(['location']) == data.summary.matches('^修改了 (.*、){0,1}集合地点(、.*){0,1}$')
+                && getAfter(eventPath(circleId, data.eventId)).data.diff(eventData(circleId, data.eventId)).affectedKeys().hasAny(['description']) == data.summary.matches('^修改了 (.*、){0,1}活动说明(、.*){0,1}$')
+                && getAfter(eventPath(circleId, data.eventId)).data.diff(eventData(circleId, data.eventId)).affectedKeys().hasAny(['carpoolEnabled', 'checklistEnabled', 'aaEnabled']) == data.summary.matches('^修改了 (.*、){0,1}筹备模块配置(、.*){0,1}$')
+              )
+            )
+          )
+          || (
+            data.actionType == 'event_locked'
+            && !logId.matches('^(availability_added|event_created|carpool_added|checklist_added)_.*$')
+            && isValidDocId(data.eventId)
+            && !('targetId' in data)
+            && exists(eventPath(circleId, data.eventId))
+            && existsAfter(eventPath(circleId, data.eventId))
+            && (isCircleAdmin(circleId) || eventData(circleId, data.eventId).creatorId == request.auth.uid)
+            && eventData(circleId, data.eventId).timeMode == 'polling'
+            && eventData(circleId, data.eventId).isLocked == false
+            && getAfter(eventPath(circleId, data.eventId)).data.selectedSlotId != ''
+            && getAfter(eventPath(circleId, data.eventId)).data.diff(eventData(circleId, data.eventId)).affectedKeys().hasOnly([
+              'selectedSlotId', 'startAt', 'endAt', 'isLocked',
+              'lastEditedAt', 'lastEditedBy', 'lastEditSummary', 'lastLogId', 'updatedAt'
+            ])
+            && getAfter(eventPath(circleId, data.eventId)).data.updatedAt == request.time
+            && 'lastLogId' in getAfter(eventPath(circleId, data.eventId)).data
+            && getAfter(eventPath(circleId, data.eventId)).data.lastLogId == logId
+            && getAfter(eventPath(circleId, data.eventId)).data.lastLogId != eventData(circleId, data.eventId).get('lastLogId', '')
+            && 'lastEditedAt' in getAfter(eventPath(circleId, data.eventId)).data
+            && getAfter(eventPath(circleId, data.eventId)).data.lastEditedAt == request.time
+            && getAfter(eventPath(circleId, data.eventId)).data.lastEditedBy == request.auth.uid
+            && getAfter(eventPath(circleId, data.eventId)).data.isLocked == true
+            && data.summary == getAfter(eventPath(circleId, data.eventId)).data.lastEditSummary
+            && matchesAnyFinalizedSlot(
+              eventData(circleId, data.eventId).candidateSlots,
+              getAfter(eventPath(circleId, data.eventId)).data.selectedSlotId,
+              getAfter(eventPath(circleId, data.eventId)).data.startAt,
+              getAfter(eventPath(circleId, data.eventId)).data.endAt,
+              data.summary
+            )
+          )
+          || (
+            data.actionType == 'aa_enabled'
+            && !logId.matches('^(availability_added|event_created|carpool_added|checklist_added)_.*$')
+            && isValidDocId(data.eventId)
+            && !('targetId' in data)
+            && exists(eventPath(circleId, data.eventId))
+            && existsAfter(eventPath(circleId, data.eventId))
+            && eventData(circleId, data.eventId).aaEnabled == false
+            && getAfter(eventPath(circleId, data.eventId)).data.aaEnabled == true
+            && getAfter(eventPath(circleId, data.eventId)).data.diff(eventData(circleId, data.eventId)).affectedKeys().hasOnly([
+              'aaEnabled', 'lastEditedAt', 'lastEditedBy', 'lastEditSummary', 'lastLogId', 'updatedAt'
+            ])
+            && getAfter(eventPath(circleId, data.eventId)).data.updatedAt == request.time
+            && 'lastLogId' in getAfter(eventPath(circleId, data.eventId)).data
+            && getAfter(eventPath(circleId, data.eventId)).data.lastLogId == logId
+            && getAfter(eventPath(circleId, data.eventId)).data.lastLogId != eventData(circleId, data.eventId).get('lastLogId', '')
+            && 'lastEditedAt' in getAfter(eventPath(circleId, data.eventId)).data
+            && getAfter(eventPath(circleId, data.eventId)).data.lastEditedAt == request.time
+            && getAfter(eventPath(circleId, data.eventId)).data.lastEditedBy == request.auth.uid
+            && data.summary == '开启了「AA 账单」模块'
+            && data.summary == getAfter(eventPath(circleId, data.eventId)).data.lastEditSummary
+          )
+          || (
+            data.actionType == 'event_lock'
+            && !logId.matches('^(availability_added|event_created|carpool_added|checklist_added)_.*$')
+            && isValidDocId(data.eventId)
+            && !('targetId' in data)
+            && exists(eventPath(circleId, data.eventId))
+            && existsAfter(eventPath(circleId, data.eventId))
+            && (isCircleAdmin(circleId) || eventData(circleId, data.eventId).creatorId == request.auth.uid)
+            && getAfter(eventPath(circleId, data.eventId)).data.diff(eventData(circleId, data.eventId)).affectedKeys().hasOnly([
+              'isLocked', 'lastLogId', 'updatedAt'
+            ])
+            && getAfter(eventPath(circleId, data.eventId)).data.updatedAt == request.time
+            && 'lastLogId' in getAfter(eventPath(circleId, data.eventId)).data
+            && getAfter(eventPath(circleId, data.eventId)).data.lastLogId == logId
+            && getAfter(eventPath(circleId, data.eventId)).data.lastLogId != eventData(circleId, data.eventId).get('lastLogId', '')
+            && getAfter(eventPath(circleId, data.eventId)).data.isLocked != eventData(circleId, data.eventId).isLocked
+            && (
+              (getAfter(eventPath(circleId, data.eventId)).data.isLocked == true && data.summary == '锁定了活动时间与地点')
+              || (getAfter(eventPath(circleId, data.eventId)).data.isLocked == false && data.summary == '解锁了活动时间与地点')
+            )
+          )
+          || (
+            data.actionType == 'event_archive'
+            && !logId.matches('^(availability_added|event_created|carpool_added|checklist_added)_.*$')
+            && isValidDocId(data.eventId)
+            && !('targetId' in data)
+            && exists(eventPath(circleId, data.eventId))
+            && existsAfter(eventPath(circleId, data.eventId))
+            && (isCircleAdmin(circleId) || eventData(circleId, data.eventId).creatorId == request.auth.uid)
+            && getAfter(eventPath(circleId, data.eventId)).data.diff(eventData(circleId, data.eventId)).affectedKeys().hasOnly([
+              'status', 'lastLogId', 'updatedAt'
+            ])
+            && getAfter(eventPath(circleId, data.eventId)).data.updatedAt == request.time
+            && 'lastLogId' in getAfter(eventPath(circleId, data.eventId)).data
+            && getAfter(eventPath(circleId, data.eventId)).data.lastLogId == logId
+            && getAfter(eventPath(circleId, data.eventId)).data.lastLogId != eventData(circleId, data.eventId).get('lastLogId', '')
+            && getAfter(eventPath(circleId, data.eventId)).data.status != eventData(circleId, data.eventId).status
+            && (
+              (getAfter(eventPath(circleId, data.eventId)).data.status == 'archived' && data.summary == '归档了活动')
+              || (getAfter(eventPath(circleId, data.eventId)).data.status == 'active' && data.summary == '恢复了活动')
+            )
+          )
+          || (
+            data.actionType == 'aa_lock'
+            && !logId.matches('^(availability_added|event_created|carpool_added|checklist_added)_.*$')
+            && isValidDocId(data.eventId)
+            && !('targetId' in data)
+            && exists(eventPath(circleId, data.eventId))
+            && existsAfter(eventPath(circleId, data.eventId))
+            && (isCircleAdmin(circleId) || eventData(circleId, data.eventId).creatorId == request.auth.uid)
+            && getAfter(eventPath(circleId, data.eventId)).data.diff(eventData(circleId, data.eventId)).affectedKeys().hasOnly([
+              'aaLocked', 'lastLogId', 'updatedAt'
+            ])
+            && getAfter(eventPath(circleId, data.eventId)).data.updatedAt == request.time
+            && 'lastLogId' in getAfter(eventPath(circleId, data.eventId)).data
+            && getAfter(eventPath(circleId, data.eventId)).data.lastLogId == logId
+            && getAfter(eventPath(circleId, data.eventId)).data.lastLogId != eventData(circleId, data.eventId).get('lastLogId', '')
+            && getAfter(eventPath(circleId, data.eventId)).data.aaLocked != eventData(circleId, data.eventId).aaLocked
+            && (
+              (getAfter(eventPath(circleId, data.eventId)).data.aaLocked == true && data.summary == '锁定了 AA 账单')
+              || (getAfter(eventPath(circleId, data.eventId)).data.aaLocked == false && data.summary == '解锁了 AA 账单')
+            )
+          )
+          || (
+            data.actionType == 'rsvp_updated'
+            && !logId.matches('^(availability_added|event_created|carpool_added|checklist_added)_.*$')
+            && isValidDocId(data.eventId)
+            && 'targetId' in data
+            && existsAfter(rsvpPath(circleId, data.targetId))
+            && getAfter(rsvpPath(circleId, data.targetId)).data.eventId == data.eventId
+            && getAfter(rsvpPath(circleId, data.targetId)).data.memberId == request.auth.uid
+            && getAfter(rsvpPath(circleId, data.targetId)).data.updatedAt == request.time
+            && 'lastLogId' in getAfter(rsvpPath(circleId, data.targetId)).data
+            && getAfter(rsvpPath(circleId, data.targetId)).data.lastLogId == logId
+            && (
+              !exists(rsvpPath(circleId, data.targetId))
+              || getAfter(rsvpPath(circleId, data.targetId)).data.lastLogId != get(rsvpPath(circleId, data.targetId)).data.get('lastLogId', '')
+            )
+            && (
+              (getAfter(rsvpPath(circleId, data.targetId)).data.response == 'going' && matchesRsvpSummary(data.summary, '参加', getAfter(rsvpPath(circleId, data.targetId)).data.plusOnes))
+              || (getAfter(rsvpPath(circleId, data.targetId)).data.response == 'maybe' && matchesRsvpSummary(data.summary, '待定', getAfter(rsvpPath(circleId, data.targetId)).data.plusOnes))
+              || (getAfter(rsvpPath(circleId, data.targetId)).data.response == 'cant' && data.summary == '更新报名为「暂不去」')
+            )
+          )
+          || (
+            data.actionType == 'carpool_added'
+            && isValidDocId(data.eventId)
+            && 'targetId' in data
+            && logId == 'carpool_added_' + data.targetId
+            && !exists(carpoolPath(circleId, data.targetId))
+            && existsAfter(carpoolPath(circleId, data.targetId))
+            && getAfter(carpoolPath(circleId, data.targetId)).data.eventId == data.eventId
+            && getAfter(carpoolPath(circleId, data.targetId)).data.driverId == request.auth.uid
+            && getAfter(carpoolPath(circleId, data.targetId)).data.createdAt == request.time
+            && (
+              (getAfter(carpoolPath(circleId, data.targetId)).data.type == 'offer' && data.summary == '发布了顺路车位：' + getAfter(carpoolPath(circleId, data.targetId)).data.routeInfo)
+              || (getAfter(carpoolPath(circleId, data.targetId)).data.type == 'request' && data.summary == '发布了求捎带请求：' + getAfter(carpoolPath(circleId, data.targetId)).data.routeInfo)
+            )
+          )
+          || (
+            data.actionType == 'checklist_added'
+            && isValidDocId(data.eventId)
+            && 'targetId' in data
+            && logId == 'checklist_added_' + data.targetId
+            && !exists(checklistPath(circleId, data.targetId))
+            && existsAfter(checklistPath(circleId, data.targetId))
+            && getAfter(checklistPath(circleId, data.targetId)).data.eventId == data.eventId
+            && getAfter(checklistPath(circleId, data.targetId)).data.createdBy == request.auth.uid
+            && getAfter(checklistPath(circleId, data.targetId)).data.createdAt == request.time
+            && data.summary == '新增待办物资「' + getAfter(checklistPath(circleId, data.targetId)).data.title + '」'
+          )
+          || (
+            data.actionType == 'checklist_claim'
+            && !logId.matches('^(availability_added|event_created|carpool_added|checklist_added)_.*$')
+            && isValidDocId(data.eventId)
+            && 'targetId' in data
+            && exists(checklistPath(circleId, data.targetId))
+            && existsAfter(checklistPath(circleId, data.targetId))
+            && getAfter(checklistPath(circleId, data.targetId)).data.eventId == data.eventId
+            && getAfter(checklistPath(circleId, data.targetId)).data.updatedAt == request.time
+            && 'lastLogId' in getAfter(checklistPath(circleId, data.targetId)).data
+            && getAfter(checklistPath(circleId, data.targetId)).data.lastLogId == logId
+            && getAfter(checklistPath(circleId, data.targetId)).data.lastLogId != get(checklistPath(circleId, data.targetId)).data.get('lastLogId', '')
+            && getAfter(checklistPath(circleId, data.targetId)).data.ownerMemberId != get(checklistPath(circleId, data.targetId)).data.get('ownerMemberId', '')
+            && getAfter(checklistPath(circleId, data.targetId)).data.diff(get(checklistPath(circleId, data.targetId)).data).affectedKeys().hasOnly([
+              'ownerMemberId', 'isDone', 'lastLogId', 'updatedAt'
+            ])
+            && (
+              isCircleAdmin(circleId)
+              || (
+                getAfter(checklistPath(circleId, data.targetId)).data.ownerMemberId == request.auth.uid
+                && get(checklistPath(circleId, data.targetId)).data.get('ownerMemberId', '') == ''
+              )
+              || (
+                getAfter(checklistPath(circleId, data.targetId)).data.ownerMemberId == ''
+                && get(checklistPath(circleId, data.targetId)).data.get('ownerMemberId', '') == request.auth.uid
+              )
+            )
+            && (
+              (getAfter(checklistPath(circleId, data.targetId)).data.ownerMemberId == '' && data.summary == '取消认领了「' + getAfter(checklistPath(circleId, data.targetId)).data.title + '」')
+              || (getAfter(checklistPath(circleId, data.targetId)).data.ownerMemberId != '' && data.summary == '认领了「' + getAfter(checklistPath(circleId, data.targetId)).data.title + '」')
+            )
+          );
+        }
+
         allow get, list: if isCircleMember(circleId);
         allow create: if isCircleMember(circleId)
+          && !exists(activityLogPath(circleId, logId))
           && isValidActivityLog(request.resource.data)
           && request.resource.data.circleId == circleId
           && request.resource.data.actorMemberId == request.auth.uid
-          && ((request.resource.data.actionType == 'availability_added' && request.resource.data.eventId == '') || eventExists(circleId, request.resource.data.eventId))
+          && isAuthorizedActivityLog(circleId, logId, request.resource.data)
           && request.resource.data.createdAt == request.time;
         allow update, delete: if false;
       }
