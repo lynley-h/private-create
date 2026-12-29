@@ -56,11 +56,14 @@ import { CreateEditEventModal } from './components/CreateEditEventModal';
 import { CircleAdminModal } from './components/CircleAdminModal';
 import { apiRequest } from './utils/api';
 import {
+  detectInAppBrowser,
   extractInviteCode,
   fetchInvitePreview,
+  isSessionStorageAvailable,
   mapAuthError,
   normalizeAccountToEmail,
   type AuthActionResult,
+  type AuthErrorBannerInfo,
 } from './utils/authHelpers';
 import { readAckedEditMillis, writeAckedEditMillis } from './utils/icsAndSummary';
 
@@ -72,10 +75,11 @@ export default function App() {
   const [authReady, setAuthReady] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
   const [joiningCircle, setJoiningCircle] = useState(false);
-  const [authError, setAuthError] = useState<string | null>(null);
+  const [authError, setAuthError] = useState<AuthErrorBannerInfo | null>(null);
   const manualAuthFlowRef = useRef(false);
   const [dismissedAnonBanner, setDismissedAnonBanner] = useState(false);
   const [showAnonLogoutConfirm, setShowAnonLogoutConfirm] = useState(false);
+  const inAppBrowser = useMemo(() => detectInAppBrowser(), []);
   const [isEmbedded] = useState(() => {
     try {
       return window.self !== window.top;
@@ -569,13 +573,26 @@ export default function App() {
       window.location.replace(next.toString());
       return;
     }
+    if (!isSessionStorageAvailable()) {
+      const mapped = mapAuthError({ code: 'auth/web-storage-unsupported' }, 'google');
+      setAuthError({
+        message: mapped.message,
+        hint: mapped.hint,
+        suggestExternalBrowser: mapped.suggestExternalBrowser,
+      });
+      return;
+    }
     setSigningIn(true);
     setAuthError(null);
     try {
       await signInWithPopup(auth, new GoogleAuthProvider());
     } catch (err) {
       const mapped = mapAuthError(err, 'google');
-      setAuthError(mapped.message);
+      setAuthError({
+        message: mapped.message,
+        hint: mapped.hint,
+        suggestExternalBrowser: mapped.suggestExternalBrowser,
+      });
     } finally {
       setSigningIn(false);
     }
@@ -629,7 +646,9 @@ export default function App() {
         onGoogleSignIn={handleGoogleSignIn}
         signingIn={signingIn}
         authError={authError}
+        onClearAuthError={() => setAuthError(null)}
         isEmbedded={isEmbedded}
+        inAppBrowser={inAppBrowser}
       />
     );
   }
