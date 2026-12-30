@@ -11,10 +11,10 @@ import {
 } from 'lucide-react';
 import {
   collection,
-  addDoc,
   deleteDoc,
   doc,
-  Timestamp,
+  serverTimestamp,
+  writeBatch,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import type {
@@ -26,6 +26,7 @@ import type {
   RsvpDoc,
 } from '../types';
 import { CATEGORY_META, WEEKDAY_LABELS } from '../types';
+import { addActivityLogToBatch } from '../utils/activityLog';
 import {
   doesAvailabilityMatchDate,
   getEventEntriesForDate,
@@ -50,7 +51,6 @@ interface AvailabilityCalendarProps {
   focusMonthRequest?: { year: number; month: number; nonce: number } | null;
   onSelectEvent: (eventId: string, occurrenceKey?: string, focusSlotId?: string) => void;
   onCreateEventForDate: (dateKey: string) => void;
-  onLogActivity: (actionType: string, summary: string, eventId?: string) => Promise<void>;
   showAddModal: boolean;
   onCloseAddModal: () => void;
   onOpenAddModal: () => void;
@@ -144,7 +144,6 @@ export function AvailabilityCalendar({
   focusMonthRequest,
   onSelectEvent,
   onCreateEventForDate,
-  onLogActivity,
   showAddModal,
   onCloseAddModal,
   onOpenAddModal,
@@ -434,8 +433,9 @@ export function AvailabilityCalendar({
     setSubmitting(true);
     const colPath = `circles/${circleId}/availabilities`;
     try {
-      const nowTs = Timestamp.now();
-      await addDoc(collection(db, colPath), {
+      const batch = writeBatch(db);
+      const newAvailRef = doc(collection(db, colPath));
+      batch.set(newAvailRef, {
         circleId,
         memberId: currentUid,
         kind,
@@ -444,16 +444,24 @@ export function AvailabilityCalendar({
         weekdays: kind === 'recurring' ? weekdays : [],
         timeHint: timeHint.trim().slice(0, 40),
         note: note.trim().slice(0, 200),
-        createdAt: nowTs,
-        updatedAt: nowTs,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
       });
-      const me = membersById[currentUid]?.nickname || '朋友';
-      await onLogActivity(
-        'availability_added',
-        kind === 'single'
-          ? `${me} 发布了 ${sDate.slice(5)}${eDate !== sDate ? `~${eDate.slice(5)}` : ''} 的休假/空闲`
-          : `${me} 发布了周期空闲（${weekdays.map((w) => WEEKDAY_LABELS[w]).join('/')}）`
-      );
+      addActivityLogToBatch(batch, {
+        circleId,
+        actorMemberId: currentUid,
+        actionType: 'availability_added',
+        summary:
+          kind === 'single'
+            ? eDate === sDate
+              ? `发布了 ${sDate} 的休假/空闲`
+              : `发布了 ${sDate}~${eDate} 的休假/空闲`
+            : `发布了 ${sDate}~${eDate} 的周期空闲`,
+        eventId: '',
+        targetId: newAvailRef.id,
+        deterministicId: `availability_added_${newAvailRef.id}`,
+      });
+      await batch.commit();
       setNote('');
       onCloseAddModal();
     } catch (err) {

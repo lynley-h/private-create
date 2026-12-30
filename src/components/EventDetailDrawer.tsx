@@ -25,9 +25,10 @@ import {
   collection,
   deleteDoc,
   doc,
+  serverTimestamp,
   setDoc,
-  Timestamp,
   updateDoc,
+  writeBatch,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import type {
@@ -59,13 +60,17 @@ import {
   formatYuan,
   parseYuanToCents,
 } from '../utils/aaSettlement';
+import { addActivityLogToBatch } from '../utils/activityLog';
 import {
   buildWechatSummary,
   doesAvailabilityMatchDate,
   downloadIcsFile,
+  formatCreatorTimestamp,
   formatEventTimeSummary,
   formatShortDate,
   getUpcomingOccurrences,
+  hasUnseenEventEdit,
+  resolveEventModules,
 } from '../utils/icsAndSummary';
 import { apiRequest } from '../utils/api';
 
@@ -85,12 +90,13 @@ interface EventDetailDrawerProps {
   settlements: SettlementDoc[];
   comments: CommentDoc[];
   activityLogs: ActivityLogDoc[];
+  ackedEditMillis: number;
+  onAckEdit: (eventId: string, editMillis: number) => void;
   initialOccurrenceKey?: string | null;
   focusSlotId?: string | null;
   onClose: () => void;
   onEdit: () => void;
   onNotify: (msg: string, isError?: boolean) => void;
-  onLogActivity: (actionType: string, summary: string, eventId?: string) => Promise<void>;
 }
 
 export function EventDetailDrawer({
@@ -109,12 +115,13 @@ export function EventDetailDrawer({
   settlements,
   comments,
   activityLogs,
+  ackedEditMillis,
+  onAckEdit,
   initialOccurrenceKey,
   focusSlotId,
   onClose,
   onEdit,
   onNotify,
-  onLogActivity,
 }: EventDetailDrawerProps) {
   const occurrences = useMemo(() => {
     const base = getUpcomingOccurrences(event, 4);
@@ -146,17 +153,49 @@ export function EventDetailDrawer({
   }, [event.id, event.timeMode, initialOccurrenceKey, occurrences]);
   const effectiveOcc = occurrences.includes(occurrenceKey) ? occurrenceKey : occurrences[0] || 'once';
 
-  const [activeTab, setActiveTab] = useState<'rsvp' | 'carpool' | 'checklist' | 'aa' | 'chat'>('rsvp');
+  const [activeTab, setActiveTab] = useState<'rsvp' | 'chat' | 'carpool' | 'checklist' | 'aa'>('rsvp');
   const [showCopyMenu, setShowCopyMenu] = useState(false);
+  const [showModuleMenu, setShowModuleMenu] = useState(false);
+  const [isEditingRsvp, setIsEditingRsvp] = useState(false);
 
+  const isArchived = event.status === 'archived';
   const isCreator = event.creatorId === currentUid;
   const canManageLock = isCreator || isAdmin;
   const canCoEdit =
-    canManageLock || (event.status === 'active' && event.editPolicy === 'all_members' && !event.isLocked);
+    !isArchived && (canManageLock || (event.editPolicy === 'all_members' && !event.isLocked));
+  const canEnableAaOnly =
+    !isArchived && !canCoEdit && !event.aaLocked && !event.aaEnabled;
   const cat = CATEGORY_META[event.category] || CATEGORY_META.other;
-  const meName = membersById[currentUid]?.nickname || '朋友';
+  const creatorMember = membersById[event.creatorId];
+  const creatorName = creatorMember?.nickname || '圈内成员';
+  const createdFullText = formatCreatorTimestamp(event.createdAt, true);
+  const editorName = event.lastEditedBy ? membersById[event.lastEditedBy]?.nickname || '成员' : '成员';
+  const lastEditedText = formatCreatorTimestamp(event.lastEditedAt, false);
 
   const activeMembers = useMemo(() => members.filter((m) => !m.isRemoved), [members]);
+
+  // Event-wide counts for legacy module backward compatibility
+  const eventCarpoolsCount = useMemo(
+    () => carpools.filter((c) => c.eventId === event.id).length,
+    [carpools, event.id]
+  );
+  const eventChecklistCount = useMemo(
+    () => checklist.filter((c) => c.eventId === event.id).length,
+    [checklist, event.id]
+  );
+  const eventExpensesCount = useMemo(
+    () => expenses.filter((e) => e.eventId === event.id).length,
+    [expenses, event.id]
+  );
+  const modules = useMemo(
+    () =>
+      resolveEventModules(event, {
+        carpoolsCount: eventCarpoolsCount,
+        checklistCount: eventChecklistCount,
+        expensesCount: eventExpensesCount,
+      }),
+    [event, eventCarpoolsCount, eventChecklistCount, eventExpensesCount]
+  );
 
   // Scoped sub-collections by occurrence (deduplicated by memberId as defense in depth)
   const scopedRsvps = useMemo(() => {
@@ -167,6 +206,28 @@ export function EventDetailDrawer({
     return Array.from(map.values());
   }, [rsvps, event.id, effectiveOcc]);
   const myRsvp = scopedRsvps.find((r) => r.memberId === currentUid);
+
+  const unseenEdit = hasUnseenEventEdit(
+    event,
+    currentUid,
+    myRsvp?.updatedAt?.toMillis?.() || 0,
+    ackedEditMillis
+  );
+
+  useEffect(() => {
+    if (
+      (activeTab === 'carpool' && !modules.carpoolEnabled) ||
+      (activeTab === 'checklist' && !modules.checklistEnabled) ||
+      (activeTab === 'aa' && !modules.aaEnabled)
+    ) {
+      setActiveTab('rsvp');
+    }
+  }, [activeTab, modules.carpoolEnabled, modules.checklistEnabled, modules.aaEnabled]);
+
+  useEffect(() => {
+    setIsEditingRsvp(false);
+    setShowModuleMenu(false);
+  }, [event.id, effectiveOcc]);
 
   const scopedCarpools = useMemo(
     () => carpools.filter((c) => c.eventId === event.id && c.occurrenceKey === effectiveOcc),
@@ -253,13 +314,22 @@ export function EventDetailDrawer({
   // ---- Top Actions ----
   const toggleLock = async () => {
     const path = `circles/${circleId}/events/${event.id}`;
+    const summary = !event.isLocked ? '锁定了活动时间与地点' : '解锁了活动时间与地点';
     try {
-      await updateDoc(doc(db, path), { isLocked: !event.isLocked, updatedAt: Timestamp.now() });
-      await onLogActivity(
-        'event_lock',
-        `${meName} ${!event.isLocked ? '锁定了' : '解锁了'}活动时间与地点`,
-        event.id
-      );
+      const batch = writeBatch(db);
+      const logId = addActivityLogToBatch(batch, {
+        circleId,
+        actorMemberId: currentUid,
+        actionType: 'event_lock',
+        summary,
+        eventId: event.id,
+      });
+      batch.update(doc(db, path), {
+        isLocked: !event.isLocked,
+        lastLogId: logId,
+        updatedAt: serverTimestamp(),
+      });
+      await batch.commit();
       onNotify(!event.isLocked ? '已锁定活动时间地点' : '已解除锁定');
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, path);
@@ -269,7 +339,7 @@ export function EventDetailDrawer({
   const togglePin = async () => {
     const path = `circles/${circleId}/events/${event.id}`;
     try {
-      await updateDoc(doc(db, path), { isPinned: !event.isPinned, updatedAt: Timestamp.now() });
+      await updateDoc(doc(db, path), { isPinned: !event.isPinned, updatedAt: serverTimestamp() });
       onNotify(!event.isPinned ? '已置顶该活动' : '已取消置顶');
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, path);
@@ -279,13 +349,22 @@ export function EventDetailDrawer({
   const toggleArchive = async () => {
     const nextStatus = event.status === 'archived' ? 'active' : 'archived';
     const path = `circles/${circleId}/events/${event.id}`;
+    const summary = nextStatus === 'archived' ? '归档了活动' : '恢复了活动';
     try {
-      await updateDoc(doc(db, path), { status: nextStatus, updatedAt: Timestamp.now() });
-      await onLogActivity(
-        'event_archive',
-        `${meName} ${nextStatus === 'archived' ? '归档了' : '恢复了'}活动`,
-        event.id
-      );
+      const batch = writeBatch(db);
+      const logId = addActivityLogToBatch(batch, {
+        circleId,
+        actorMemberId: currentUid,
+        actionType: 'event_archive',
+        summary,
+        eventId: event.id,
+      });
+      batch.update(doc(db, path), {
+        status: nextStatus,
+        lastLogId: logId,
+        updatedAt: serverTimestamp(),
+      });
+      await batch.commit();
       onNotify(nextStatus === 'archived' ? '活动已归档' : '活动已恢复');
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, path);
@@ -329,9 +408,14 @@ export function EventDetailDrawer({
 
   // ---- Polling Votes ----
   const toggleVoteSlot = async (slotId: string) => {
+    if (isArchived || event.isLocked || event.timeMode !== 'polling') {
+      onNotify(isArchived ? '活动已归档，无法继续投票' : '投票已锁定，无法更改', true);
+      return;
+    }
     const docId = `${event.id}_${currentUid}`;
     const path = `circles/${circleId}/pollVotes/${docId}`;
-    const current = myVote?.slotIds || [];
+    const validSlotIds = new Set(event.candidateSlots.map((s) => s.id));
+    const current = (myVote?.slotIds || []).filter((id) => validSlotIds.has(id));
     const next = current.includes(slotId) ? current.filter((x) => x !== slotId) : [...current, slotId];
     try {
       await setDoc(doc(db, path), {
@@ -339,7 +423,7 @@ export function EventDetailDrawer({
         eventId: event.id,
         memberId: currentUid,
         slotIds: next,
-        updatedAt: Timestamp.now(),
+        updatedAt: serverTimestamp(),
       });
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, path);
@@ -347,19 +431,123 @@ export function EventDetailDrawer({
   };
 
   const finalizePollingSlot = async (slotId: string) => {
+    if (isArchived || event.isLocked) return;
     const slot = event.candidateSlots.find((s) => s.id === slotId);
     if (!slot) return;
     const path = `circles/${circleId}/events/${event.id}`;
+    const rawStart = (slot.startTime || '').slice(0, 5);
+    const rawEnd = (slot.endTime || '').slice(0, 5);
+    const slotStart = /^([01]\d|2[0-3]):[0-5]\d$/.test(rawStart) ? rawStart : '10:00';
+    const slotEnd = /^([01]\d|2[0-3]):[0-5]\d$/.test(rawEnd) ? rawEnd : '20:00';
+    const summary = `敲定日期为 ${slot.date}（${slotStart}-${slotEnd}）并锁定时间`;
     try {
-      await updateDoc(doc(db, path), {
-        selectedSlotId: slotId,
-        startAt: `${slot.date}T${slot.startTime || '10:00'}`,
-        endAt: `${slot.date}T${slot.endTime || '20:00'}`,
-        isLocked: true,
-        updatedAt: Timestamp.now(),
+      const batch = writeBatch(db);
+      const logId = addActivityLogToBatch(batch, {
+        circleId,
+        actorMemberId: currentUid,
+        actionType: 'event_locked',
+        summary,
+        eventId: event.id,
       });
-      await onLogActivity('event_locked', `${meName} 敲定日期为 ${slot.date} 并锁定时间`, event.id);
+      batch.update(doc(db, path), {
+        selectedSlotId: slotId,
+        startAt: `${slot.date}T${slotStart}`,
+        endAt: `${slot.date}T${slotEnd}`,
+        isLocked: true,
+        lastEditedAt: serverTimestamp(),
+        lastEditedBy: currentUid,
+        lastEditSummary: summary,
+        lastLogId: logId,
+        updatedAt: serverTimestamp(),
+      });
+      await batch.commit();
+      onAckEdit(event.id, Date.now() + 60000);
       onNotify(`已敲定 ${slot.date} 并锁定！`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  // ---- Optional Module Quick Toggle ----
+  const handleToggleModule = async (key: 'carpoolEnabled' | 'checklistEnabled' | 'aaEnabled') => {
+    if (isArchived) {
+      onNotify('活动已归档，恢复后可调整筹备模块', true);
+      return;
+    }
+    const currentVal = modules[key];
+    const nextVal = !currentVal;
+    const path = `circles/${circleId}/events/${event.id}`;
+    const label = key === 'carpoolEnabled' ? '顺路拼车' : key === 'checklistEnabled' ? '物资分工' : 'AA 账单';
+    setShowModuleMenu(false);
+
+    if (key === 'aaEnabled' && !nextVal && eventExpensesCount > 0) {
+      onNotify('已有账单记录，暂不能隐藏 AA 账单', true);
+      return;
+    }
+
+    if (!canCoEdit) {
+      if (key === 'aaEnabled' && nextVal && canEnableAaOnly) {
+        const aaSummary = '开启了「AA 账单」模块';
+        try {
+          const batch = writeBatch(db);
+          const logId = addActivityLogToBatch(batch, {
+            circleId,
+            actorMemberId: currentUid,
+            actionType: 'aa_enabled',
+            summary: aaSummary,
+            eventId: event.id,
+          });
+          batch.update(doc(db, path), {
+            aaEnabled: true,
+            lastEditedAt: serverTimestamp(),
+            lastEditedBy: currentUid,
+            lastEditSummary: aaSummary,
+            lastLogId: logId,
+            updatedAt: serverTimestamp(),
+          });
+          await batch.commit();
+          onAckEdit(event.id, Date.now() + 60000);
+          setActiveTab('aa');
+          onNotify('已开启 AA 账单记账');
+        } catch (err) {
+          handleFirestoreError(err, OperationType.UPDATE, path);
+        }
+      }
+      return;
+    }
+
+    if (key === 'aaEnabled' && event.aaLocked && !isAdmin) {
+      onNotify('AA 账单已锁定，如需修改请联系管理员', true);
+      return;
+    }
+
+    const isEnablingAa = key === 'aaEnabled' && nextVal;
+    const summary = isEnablingAa ? '开启了「AA 账单」模块' : `${nextVal ? '开启了' : '隐藏了'}「${label}」模块`;
+    try {
+      const batch = writeBatch(db);
+      const logId = addActivityLogToBatch(batch, {
+        circleId,
+        actorMemberId: currentUid,
+        actionType: isEnablingAa ? 'aa_enabled' : 'event_updated',
+        summary,
+        eventId: event.id,
+      });
+      batch.update(doc(db, path), {
+        [key]: nextVal,
+        lastEditedAt: serverTimestamp(),
+        lastEditedBy: currentUid,
+        lastEditSummary: summary,
+        lastLogId: logId,
+        updatedAt: serverTimestamp(),
+      });
+      await batch.commit();
+      onAckEdit(event.id, Date.now() + 60000);
+      if (nextVal) {
+        setActiveTab(key === 'carpoolEnabled' ? 'carpool' : key === 'checklistEnabled' ? 'checklist' : 'aa');
+        onNotify(`已开启「${label}」`);
+      } else {
+        onNotify(`已隐藏「${label}」（历史记录仍会保留）`);
+      }
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, path);
     }
@@ -368,35 +556,70 @@ export function EventDetailDrawer({
   // ---- RSVP Save ----
   const handleSaveRsvp = async () => {
     if (savingRsvp) return;
+    if (isArchived) {
+      onNotify('活动已归档，恢复后可修改报名', true);
+      return;
+    }
     setSavingRsvp(true);
     const docId = `${event.id}_${effectiveOcc}_${currentUid}`;
     const path = `circles/${circleId}/rsvps/${docId}`;
-    const nowTs = Timestamp.now();
+    const cleanHhMm = (v: string, fallback: string) =>
+      /^([01]\d|2[0-3]):[0-5]\d$/.test((v || '').slice(0, 5)) ? v.slice(0, 5) : fallback;
+    const normalizedArrival = rsvpResp === 'cant' ? 'full' : arrivalMode;
+    const normalizedLate =
+      rsvpResp !== 'cant' && (normalizedArrival === 'late' || normalizedArrival === 'both')
+        ? cleanHhMm(lateTime, '20:30')
+        : '';
+    const normalizedLeave =
+      rsvpResp !== 'cant' && (normalizedArrival === 'early_leave' || normalizedArrival === 'both')
+        ? cleanHhMm(leaveTime, '22:00')
+        : '';
+    const normalizedPlus = rsvpResp === 'cant' ? 0 : Math.min(10, Math.max(0, Math.round(plusOnes)));
+    const normalizedNote = rsvpNote.trim().slice(0, 200);
+    const respLabel = rsvpResp === 'going' ? '参加' : rsvpResp === 'maybe' ? '待定' : '暂不去';
     try {
-      await setDoc(doc(db, path), {
+      const batch = writeBatch(db);
+      const logId = addActivityLogToBatch(batch, {
         circleId,
+        actorMemberId: currentUid,
+        actionType: 'rsvp_updated',
+        summary: `更新报名为「${respLabel}${normalizedPlus > 0 ? ` +${normalizedPlus}` : ''}」`,
         eventId: event.id,
-        occurrenceKey: effectiveOcc,
-        memberId: currentUid,
-        response: rsvpResp,
-        arrivalMode: rsvpResp === 'cant' ? 'full' : arrivalMode,
-        lateTime: rsvpResp !== 'cant' && (arrivalMode === 'late' || arrivalMode === 'both') ? lateTime : '',
-        leaveTime: rsvpResp !== 'cant' && (arrivalMode === 'early_leave' || arrivalMode === 'both') ? leaveTime : '',
-        plusOnes: rsvpResp === 'cant' ? 0 : Math.min(10, Math.max(0, Math.round(plusOnes))),
-        note: rsvpNote.trim().slice(0, 200),
-        createdAt: myRsvp?.createdAt || nowTs,
-        updatedAt: nowTs,
+        targetId: docId,
       });
-      if (canCoEdit) {
-        await updateDoc(doc(db, `circles/${circleId}/events/${event.id}`), { updatedAt: nowTs });
+      if (myRsvp) {
+        batch.update(doc(db, path), {
+          response: rsvpResp,
+          arrivalMode: normalizedArrival,
+          lateTime: normalizedLate,
+          leaveTime: normalizedLeave,
+          plusOnes: normalizedPlus,
+          note: normalizedNote,
+          lastLogId: logId,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.set(doc(db, path), {
+          circleId,
+          eventId: event.id,
+          occurrenceKey: effectiveOcc,
+          memberId: currentUid,
+          response: rsvpResp,
+          arrivalMode: normalizedArrival,
+          lateTime: normalizedLate,
+          leaveTime: normalizedLeave,
+          plusOnes: normalizedPlus,
+          note: normalizedNote,
+          lastLogId: logId,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
       }
-      const respLabel = rsvpResp === 'going' ? '参加' : rsvpResp === 'maybe' ? '待定' : '暂不去';
-      await onLogActivity(
-        'rsvp_updated',
-        `${meName} 更新报名为「${respLabel}${plusOnes > 0 && rsvpResp !== 'cant' ? ` +${plusOnes}` : ''}」`,
-        event.id
-      );
-      onNotify('报名状态已保存！');
+      await batch.commit();
+      const editMs = event.lastEditedAt?.toMillis?.() || 0;
+      if (editMs > 0) onAckEdit(event.id, editMs);
+      setIsEditingRsvp(false);
+      onNotify('报名状态已保存并自动收起！');
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, path);
     } finally {
@@ -408,28 +631,39 @@ export function EventDetailDrawer({
   const handleAddCarpool = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!routeInfo.trim()) return;
+    if (isArchived) {
+      onNotify('活动已归档，恢复后可发布拼车', true);
+      return;
+    }
     const colPath = `circles/${circleId}/carpools`;
-    const nowTs = Timestamp.now();
+    const cleanRoute = routeInfo.trim().slice(0, 200);
     try {
-      await addDoc(collection(db, colPath), {
+      const newCarpoolRef = doc(collection(db, colPath));
+      const batch = writeBatch(db);
+      batch.set(newCarpoolRef, {
         circleId,
         eventId: event.id,
         occurrenceKey: effectiveOcc,
         driverId: currentUid,
         type: carType,
-        routeInfo: routeInfo.trim().slice(0, 200),
+        routeInfo: cleanRoute,
         departTime: departTime.trim().slice(0, 40),
         totalSeats: carType === 'offer' ? Math.min(20, Math.max(1, Math.round(totalSeats))) : 0,
         note: carNote.trim().slice(0, 200),
         passengers: [],
-        createdAt: nowTs,
-        updatedAt: nowTs,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
       });
-      await onLogActivity(
-        'carpool_added',
-        `${meName} 发布了${carType === 'offer' ? '顺路车位' : '求捎带请求'}：${routeInfo.trim().slice(0, 30)}`,
-        event.id
-      );
+      addActivityLogToBatch(batch, {
+        circleId,
+        actorMemberId: currentUid,
+        actionType: 'carpool_added',
+        summary: `发布了${carType === 'offer' ? '顺路车位' : '求捎带请求'}：${cleanRoute}`,
+        eventId: event.id,
+        targetId: newCarpoolRef.id,
+        deterministicId: `carpool_added_${newCarpoolRef.id}`,
+      });
+      await batch.commit();
       setRouteInfo('');
       setDepartTime('');
       setCarNote('');
@@ -463,6 +697,17 @@ export function EventDetailDrawer({
   };
 
   const handleDeleteCarpool = async (carpoolId: string) => {
+    const target = scopedCarpools.find((c) => c.id === carpoolId);
+    if (!isAdmin) {
+      if (isArchived) {
+        onNotify('活动已归档，无法删除拼车信息', true);
+        return;
+      }
+      if (target && target.passengers.length > 0) {
+        onNotify('已有同行人占座，如需取消请联系管理员', true);
+        return;
+      }
+    }
     const path = `circles/${circleId}/carpools/${carpoolId}`;
     try {
       await deleteDoc(doc(db, path));
@@ -476,22 +721,37 @@ export function EventDetailDrawer({
   const handleAddChecklist = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newItemTitle.trim()) return;
+    if (isArchived) {
+      onNotify('活动已归档，恢复后可添加物资', true);
+      return;
+    }
     const colPath = `circles/${circleId}/checklist`;
-    const nowTs = Timestamp.now();
+    const cleanTitle = newItemTitle.trim().slice(0, 120);
     try {
-      await addDoc(collection(db, colPath), {
+      const newItemRef = doc(collection(db, colPath));
+      const batch = writeBatch(db);
+      batch.set(newItemRef, {
         circleId,
         eventId: event.id,
         occurrenceKey: effectiveOcc,
         createdBy: currentUid,
         category: newItemCat,
-        title: newItemTitle.trim().slice(0, 120),
+        title: cleanTitle,
         ownerMemberId: '',
         isDone: false,
-        createdAt: nowTs,
-        updatedAt: nowTs,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
       });
-      await onLogActivity('checklist_added', `${meName} 新增待办物资「${newItemTitle.trim()}」`, event.id);
+      addActivityLogToBatch(batch, {
+        circleId,
+        actorMemberId: currentUid,
+        actionType: 'checklist_added',
+        summary: `新增待办物资「${cleanTitle}」`,
+        eventId: event.id,
+        targetId: newItemRef.id,
+        deterministicId: `checklist_added_${newItemRef.id}`,
+      });
+      await batch.commit();
       setNewItemTitle('');
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, colPath);
@@ -499,37 +759,83 @@ export function EventDetailDrawer({
   };
 
   const handleClaimChecklist = async (item: ChecklistItemDoc) => {
+    if (isArchived && !isAdmin) {
+      onNotify('活动已归档，恢复后可认领物资', true);
+      return;
+    }
     const path = `circles/${circleId}/checklist/${item.id}`;
-    const releasing = item.ownerMemberId === currentUid;
+    const releasing = Boolean(item.ownerMemberId);
     try {
-      await updateDoc(doc(db, path), {
-        ownerMemberId: releasing ? '' : currentUid,
-        isDone: releasing ? false : item.isDone,
-        updatedAt: Timestamp.now(),
+      const batch = writeBatch(db);
+      const logId = addActivityLogToBatch(batch, {
+        circleId,
+        actorMemberId: currentUid,
+        actionType: 'checklist_claim',
+        summary: releasing ? `取消认领了「${item.title}」` : `认领了「${item.title}」`,
+        eventId: event.id,
+        targetId: item.id,
       });
-      await onLogActivity(
-        'checklist_claim',
-        releasing ? `${meName} 取消认领了「${item.title}」` : `${meName} 认领了「${item.title}」`,
-        event.id
-      );
+      if (releasing) {
+        batch.update(doc(db, path), {
+          ownerMemberId: '',
+          isDone: false,
+          lastLogId: logId,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.update(doc(db, path), {
+          ownerMemberId: currentUid,
+          lastLogId: logId,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, path);
     }
   };
 
   const handleToggleChecklistDone = async (item: ChecklistItemDoc) => {
+    if (isArchived && !isAdmin) {
+      onNotify('活动已归档，恢复后可勾选物资', true);
+      return;
+    }
     const path = `circles/${circleId}/checklist/${item.id}`;
+    const nextDone = !item.isDone;
     try {
-      await updateDoc(doc(db, path), {
-        isDone: !item.isDone,
-        updatedAt: Timestamp.now(),
-      });
+      if (nextDone && !item.ownerMemberId) {
+        const batch = writeBatch(db);
+        const logId = addActivityLogToBatch(batch, {
+          circleId,
+          actorMemberId: currentUid,
+          actionType: 'checklist_claim',
+          summary: `认领了「${item.title}」`,
+          eventId: event.id,
+          targetId: item.id,
+        });
+        batch.update(doc(db, path), {
+          isDone: true,
+          ownerMemberId: currentUid,
+          lastLogId: logId,
+          updatedAt: serverTimestamp(),
+        });
+        await batch.commit();
+      } else {
+        await updateDoc(doc(db, path), {
+          isDone: nextDone,
+          updatedAt: serverTimestamp(),
+        });
+      }
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, path);
     }
   };
 
   const handleDeleteChecklist = async (itemId: string) => {
+    if (isArchived && !isAdmin) {
+      onNotify('活动已归档，无法删除物资', true);
+      return;
+    }
     const path = `circles/${circleId}/checklist/${itemId}`;
     try {
       await deleteDoc(doc(db, path));
@@ -542,10 +848,31 @@ export function EventDetailDrawer({
   const aaResult = useMemo(() => computeAaSettlement(scopedExpenses), [scopedExpenses]);
 
   const handleEnableAa = async () => {
+    if (isArchived) {
+      onNotify('活动已归档，恢复后可开启 AA 记账', true);
+      return;
+    }
     const path = `circles/${circleId}/events/${event.id}`;
+    const aaSummary = '开启了「AA 账单」模块';
     try {
-      await updateDoc(doc(db, path), { aaEnabled: true, updatedAt: Timestamp.now() });
-      await onLogActivity('aa_enabled', `${meName} 开启了活动 AA 账单记账`, event.id);
+      const batch = writeBatch(db);
+      const logId = addActivityLogToBatch(batch, {
+        circleId,
+        actorMemberId: currentUid,
+        actionType: 'aa_enabled',
+        summary: aaSummary,
+        eventId: event.id,
+      });
+      batch.update(doc(db, path), {
+        aaEnabled: true,
+        lastEditedAt: serverTimestamp(),
+        lastEditedBy: currentUid,
+        lastEditSummary: aaSummary,
+        lastLogId: logId,
+        updatedAt: serverTimestamp(),
+      });
+      await batch.commit();
+      onAckEdit(event.id, Date.now() + 60000);
       onNotify('已开启 AA 账单记账');
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, path);
@@ -554,9 +881,22 @@ export function EventDetailDrawer({
 
   const handleToggleAaLock = async () => {
     const path = `circles/${circleId}/events/${event.id}`;
+    const summary = !event.aaLocked ? '锁定了 AA 账单' : '解锁了 AA 账单';
     try {
-      await updateDoc(doc(db, path), { aaLocked: !event.aaLocked, updatedAt: Timestamp.now() });
-      await onLogActivity('aa_lock', `${meName} ${!event.aaLocked ? '锁定了' : '解锁了'} AA 账单`, event.id);
+      const batch = writeBatch(db);
+      const logId = addActivityLogToBatch(batch, {
+        circleId,
+        actorMemberId: currentUid,
+        actionType: 'aa_lock',
+        summary,
+        eventId: event.id,
+      });
+      batch.update(doc(db, path), {
+        aaLocked: !event.aaLocked,
+        lastLogId: logId,
+        updatedAt: serverTimestamp(),
+      });
+      await batch.commit();
       onNotify(!event.aaLocked ? 'AA 账单已锁定' : 'AA 账单已解锁');
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, path);
@@ -654,8 +994,11 @@ export function EventDetailDrawer({
   const handleAddComment = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!commentText.trim()) return;
+    if (event.status === 'archived') {
+      onNotify('活动已归档，恢复后可发表评论', true);
+      return;
+    }
     const colPath = `circles/${circleId}/comments`;
-    const nowTs = Timestamp.now();
     try {
       await addDoc(collection(db, colPath), {
         circleId,
@@ -663,8 +1006,8 @@ export function EventDetailDrawer({
         occurrenceKey: effectiveOcc,
         authorId: currentUid,
         content: commentText.trim().slice(0, 1000),
-        createdAt: nowTs,
-        updatedAt: nowTs,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
       });
       setCommentText('');
     } catch (err) {
@@ -733,7 +1076,66 @@ export function EventDetailDrawer({
                 <span>{event.location}</span>
               </div>
             )}
+            <div className="flex items-center flex-wrap gap-x-3 gap-y-1 pt-0.5 text-[11px] text-[#5C5347]">
+              <span className="inline-flex items-center gap-1.5">
+                <span
+                  className="w-5 h-5 rounded-full inline-flex items-center justify-center text-[11px] text-white shrink-0"
+                  style={{ backgroundColor: creatorMember?.avatarColor || '#9B8E7E' }}
+                >
+                  {creatorMember?.avatarEmoji || '🙂'}
+                </span>
+                <span>
+                  发起人：<strong className="font-semibold text-[#2D2A26]">{creatorName}</strong>
+                  {createdFullText ? ` · 发起于 ${createdFullText}` : ''}
+                </span>
+              </span>
+              {lastEditedText && (
+                <span className="text-[#8E8273]">
+                  ✏️ 最近由 {editorName} 编辑于 {lastEditedText}
+                </span>
+              )}
+            </div>
           </div>
+
+          {/* Prominent Unseen Edit Banner */}
+          {unseenEdit && (
+            <div className="rounded-2xl bg-[#FFFBEB] border border-[#F59E0B] p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="text-xs text-[#92400E] leading-relaxed min-w-0">
+                <div className="font-bold">
+                  ⚠️ {myRsvp ? '你报名后，活动信息有更新' : '活动信息有更新'}（{editorName}
+                  {lastEditedText ? ` · ${lastEditedText}` : ''}）
+                </div>
+                <div className="break-words">{event.lastEditSummary || '活动详情已修改，请留意最新安排'}</div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {!isArchived && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveTab('rsvp');
+                      setIsEditingRsvp(true);
+                      const editMs = event.lastEditedAt?.toMillis?.() || 0;
+                      if (editMs > 0) onAckEdit(event.id, editMs);
+                    }}
+                    className="px-3 py-1.5 rounded-full bg-[#FF7340] text-white text-xs font-bold hover:bg-[#EB612E] cursor-pointer"
+                  >
+                    核对/更新报名
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const editMs = event.lastEditedAt?.toMillis?.() || 0;
+                    if (editMs > 0) onAckEdit(event.id, editMs);
+                    onNotify('已确认活动变更');
+                  }}
+                  className="px-3 py-1.5 rounded-full bg-white border border-[#F5D68B] text-[#92400E] text-xs font-semibold hover:bg-[#FEF3C7] cursor-pointer"
+                >
+                  我知道了
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Action Bar */}
           <div className="flex flex-wrap items-center gap-1.5 pt-1 relative">
@@ -753,7 +1155,7 @@ export function EventDetailDrawer({
                   <button type="button" onClick={() => handleCopySummary('ping')} className="w-full text-left px-3 py-2 rounded-xl hover:bg-[#FAF8F4] cursor-pointer">
                     📣 精简催报名文案
                   </button>
-                  {event.aaEnabled && (
+                  {modules.aaEnabled && (
                     <button type="button" onClick={() => handleCopySummary('aa')} className="w-full text-left px-3 py-2 rounded-xl hover:bg-[#FAF8F4] cursor-pointer">
                       ¥ AA 结算清单
                     </button>
@@ -770,7 +1172,7 @@ export function EventDetailDrawer({
               <CalendarPlus className="w-3.5 h-3.5" /> 加到日历
             </button>
 
-            {canCoEdit && (
+            {!isArchived && canCoEdit && (
               <button
                 type="button"
                 onClick={onEdit}
@@ -780,7 +1182,7 @@ export function EventDetailDrawer({
               </button>
             )}
 
-            {canManageLock && (
+            {!isArchived && canManageLock && (
               <button
                 type="button"
                 onClick={toggleLock}
@@ -825,6 +1227,13 @@ export function EventDetailDrawer({
 
         {/* Scrollable Content */}
         <div className="flex-1 overflow-y-auto custom-scroll p-4 sm:p-6 space-y-4">
+          {event.status === 'archived' && (
+            <div className="rounded-2xl bg-[#F3EFE8] border border-[#DFD6C7] px-3.5 py-2.5 text-xs text-[#6B6155] flex items-center gap-2">
+              <Archive className="w-4 h-4 shrink-0 text-[#8E8273]" />
+              <span>该活动已归档，当前处于只读状态（不能再提交投票、报名、拼车、物资或评论）。</span>
+            </div>
+          )}
+
           {event.description && (
             <div className="scrapbook-card rounded-2xl p-3.5 text-sm text-[#4A4239] whitespace-pre-wrap leading-relaxed">
               {event.description}
@@ -891,8 +1300,9 @@ export function EventDetailDrawer({
                       <div className="flex items-center justify-between gap-2 flex-wrap">
                         <button
                           type="button"
+                          disabled={event.isLocked || event.status === 'archived'}
                           onClick={() => toggleVoteSlot(slot.id)}
-                          className="flex items-center gap-2 text-left cursor-pointer"
+                          className="flex items-center gap-2 text-left cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                         >
                           <span
                             className={`w-5 h-5 rounded-md border flex items-center justify-center ${
@@ -914,7 +1324,7 @@ export function EventDetailDrawer({
                         </button>
                         <div className="flex items-center gap-2">
                           <span className="text-xs font-bold text-[#1D6FA5]">{voters.length} 票</span>
-                          {canManageLock && !event.isLocked && (
+                          {canManageLock && !event.isLocked && !isArchived && (
                             <button
                               type="button"
                               onClick={() => finalizePollingSlot(slot.id)}
@@ -944,141 +1354,284 @@ export function EventDetailDrawer({
             </div>
           )}
 
-          {/* Module Tabs */}
-          <div className="flex gap-1.5 overflow-x-auto bg-[#EFEAE0] p-1 rounded-2xl text-xs font-semibold">
-            {(
-              [
-                ['rsvp', `报名 (${goingHeadcount})`, Users],
-                ['carpool', `拼车 (${scopedCarpools.length})`, CarFront],
-                ['checklist', `物资 (${scopedChecklist.length})`, CheckSquare],
-                ['aa', `AA账单`, ReceiptText],
-                ['chat', `评论与动态`, MessageCircle],
-              ] as const
-            ).map(([id, label, Icon]) => (
-              <button
-                key={id}
-                type="button"
-                onClick={() => setActiveTab(id)}
-                className={`shrink-0 flex items-center gap-1 px-3 py-2 rounded-xl transition cursor-pointer ${
-                  activeTab === id ? 'bg-white text-[#2D2A26] shadow-xs' : 'text-[#7A6F62]'
-                }`}
-              >
-                <Icon className="w-3.5 h-3.5" /> {label}
-              </button>
-            ))}
-          </div>
+          {/* Dynamic Module Tabs + "+ 模块" Quick Toggle */}
+          <div className="relative">
+            <div className="flex items-center gap-1.5 overflow-x-auto bg-[#EFEAE0] p-1 rounded-2xl text-xs font-semibold">
+              {[
+                { id: 'rsvp' as const, label: `报名 (${goingHeadcount})`, Icon: Users, show: true },
+                { id: 'chat' as const, label: `评论动态 (${scopedComments.length})`, Icon: MessageCircle, show: true },
+                { id: 'carpool' as const, label: `拼车 (${scopedCarpools.length})`, Icon: CarFront, show: modules.carpoolEnabled },
+                { id: 'checklist' as const, label: `物资 (${scopedChecklist.length})`, Icon: CheckSquare, show: modules.checklistEnabled },
+                { id: 'aa' as const, label: 'AA账单', Icon: ReceiptText, show: modules.aaEnabled },
+              ]
+                .filter((t) => t.show)
+                .map(({ id, label, Icon }) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => {
+                      setActiveTab(id);
+                      setShowModuleMenu(false);
+                    }}
+                    className={`shrink-0 flex items-center gap-1 px-3 py-2 rounded-xl transition cursor-pointer ${
+                      activeTab === id ? 'bg-white text-[#2D2A26] shadow-xs' : 'text-[#7A6F62]'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5" /> {label}
+                  </button>
+                ))}
 
-          {/* TAB 1: RSVP */}
-          {activeTab === 'rsvp' && (
-            <div className="space-y-4">
-              <div className="scrapbook-card rounded-3xl p-4 space-y-3">
-                <div className="text-sm font-bold text-[#2D2A26]">我的报名与到离时间</div>
-                <div className="grid grid-cols-3 gap-2">
-                  {(
-                    [
-                      ['going', '🙋 参加', 'bg-[#ECF8F3] border-[#69C8A0] text-[#166047]'],
-                      ['maybe', '🤔 待定', 'bg-[#FEF6E4] border-[#ECC774] text-[#8F5910]'],
-                      ['cant', '😢 不去', 'bg-[#F3EFE8] border-[#D3CABC] text-[#6B6155]'],
-                    ] as const
-                  ).map(([val, label, cls]) => (
-                    <button
-                      key={val}
-                      type="button"
-                      onClick={() => setRsvpResp(val)}
-                      className={`py-2.5 rounded-2xl text-xs font-bold border transition cursor-pointer ${
-                        rsvpResp === val ? `${cls} ring-1 ring-current` : 'bg-[#FAF8F4] border-[#EDE6DA] text-[#7D7162]'
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-
-                {rsvpResp !== 'cant' && (
-                  <>
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
-                      {(
-                        [
-                          ['full', '全程在'],
-                          ['late', '会晚到'],
-                          ['early_leave', '提前走'],
-                          ['both', '晚到+早走'],
-                        ] as const
-                      ).map(([mode, label]) => (
-                        <button
-                          key={mode}
-                          type="button"
-                          onClick={() => setArrivalMode(mode)}
-                          className={`py-2 rounded-xl text-xs font-medium border cursor-pointer ${
-                            arrivalMode === mode
-                              ? 'bg-[#FFF0E8] border-[#FF7340] text-[#C8532B]'
-                              : 'bg-[#FAF8F4] border-[#EDE6DA] text-[#6B6155]'
-                          }`}
-                        >
-                          {label}
-                        </button>
-                      ))}
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                      {(arrivalMode === 'late' || arrivalMode === 'both') && (
-                        <label className="block">
-                          <span className="text-[11px] text-[#7D7162]">预计到达</span>
-                          <input
-                            type="time"
-                            value={lateTime}
-                            onChange={(e) => setLateTime(e.target.value)}
-                            className="mt-1 w-full rounded-xl border border-[#E5DDD0] bg-[#FAF8F4] px-2.5 py-1.5 text-xs"
-                          />
-                        </label>
-                      )}
-                      {(arrivalMode === 'early_leave' || arrivalMode === 'both') && (
-                        <label className="block">
-                          <span className="text-[11px] text-[#7D7162]">预计离开</span>
-                          <input
-                            type="time"
-                            value={leaveTime}
-                            onChange={(e) => setLeaveTime(e.target.value)}
-                            className="mt-1 w-full rounded-xl border border-[#E5DDD0] bg-[#FAF8F4] px-2.5 py-1.5 text-xs"
-                          />
-                        </label>
-                      )}
-                      <label className="block">
-                        <span className="text-[11px] text-[#7D7162]">带家属/朋友 (+N)</span>
-                        <input
-                          type="number"
-                          min={0}
-                          max={10}
-                          value={plusOnes}
-                          onChange={(e) => setPlusOnes(Number(e.target.value))}
-                          className="mt-1 w-full rounded-xl border border-[#E5DDD0] bg-[#FAF8F4] px-2.5 py-1.5 text-xs"
-                        />
-                      </label>
-                    </div>
-                  </>
-                )}
-
-                <input
-                  type="text"
-                  maxLength={200}
-                  value={rsvpNote}
-                  onChange={(e) => setRsvpNote(e.target.value)}
-                  placeholder="一句话备注（例如：不吃香菜 / 晚点带冰块过来）"
-                  className="w-full rounded-xl border border-[#E5DDD0] bg-[#FAF8F4] px-3 py-2 text-xs"
-                />
-
+              {(canCoEdit || canEnableAaOnly) && (
                 <button
                   type="button"
-                  onClick={handleSaveRsvp}
-                  disabled={savingRsvp}
-                  className="w-full py-2.5 rounded-2xl bg-[#FF7340] text-white text-xs font-bold hover:bg-[#EB612E] disabled:opacity-60 cursor-pointer"
+                  onClick={() => setShowModuleMenu((v) => !v)}
+                  className="shrink-0 ml-auto inline-flex items-center gap-1 px-2.5 py-2 rounded-xl border border-dashed border-[#CBBFAF] text-[#5C5347] hover:bg-white/70 transition cursor-pointer"
                 >
-                  {savingRsvp ? '保存中...' : myRsvp ? '更新我的报名' : '提交报名'}
+                  <Plus className="w-3.5 h-3.5" /> 模块
                 </button>
-              </div>
+              )}
+            </div>
 
-              {/* Attendees List */}
-              <div className="scrapbook-card rounded-3xl p-4 space-y-3">
+            {showModuleMenu && (canCoEdit || canEnableAaOnly) && (
+              <div className="absolute right-0 top-12 z-30 w-60 rounded-2xl bg-white shadow-xl border border-[#EAE2D6] p-2 space-y-1 text-xs">
+                <div className="px-2.5 py-1 text-[11px] font-semibold text-[#7D7162]">
+                  {canCoEdit ? '按需开启或隐藏可选栏目' : '本场未锁账单，可开启 AA 记账'}
+                </div>
+                {canCoEdit && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => handleToggleModule('carpoolEnabled')}
+                      className="w-full px-2.5 py-2 rounded-xl hover:bg-[#FAF8F4] flex items-center justify-between gap-2 cursor-pointer"
+                    >
+                      <span className="font-semibold text-[#2D2A26]">🚗 顺路拼车</span>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${
+                          modules.carpoolEnabled ? 'bg-[#ECF8F3] text-[#1E7A5B]' : 'bg-[#F3EFE8] text-[#7D7162]'
+                        }`}
+                      >
+                        {modules.carpoolEnabled ? '已开启' : '点击开启'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleToggleModule('checklistEnabled')}
+                      className="w-full px-2.5 py-2 rounded-xl hover:bg-[#FAF8F4] flex items-center justify-between gap-2 cursor-pointer"
+                    >
+                      <span className="font-semibold text-[#2D2A26]">🎒 物资分工</span>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${
+                          modules.checklistEnabled ? 'bg-[#ECF8F3] text-[#1E7A5B]' : 'bg-[#F3EFE8] text-[#7D7162]'
+                        }`}
+                      >
+                        {modules.checklistEnabled ? '已开启' : '点击开启'}
+                      </span>
+                    </button>
+                  </>
+                )}
+                {(canCoEdit || canEnableAaOnly) && (
+                  <button
+                    type="button"
+                    disabled={
+                      (canCoEdit && event.aaLocked && !isAdmin) ||
+                      (modules.aaEnabled && eventExpensesCount > 0)
+                    }
+                    onClick={() => handleToggleModule('aaEnabled')}
+                    className="w-full px-2.5 py-2 rounded-xl hover:bg-[#FAF8F4] flex items-center justify-between gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    <span className="font-semibold text-[#2D2A26]">🧾 AA 账单</span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${
+                        modules.aaEnabled ? 'bg-[#ECF8F3] text-[#1E7A5B]' : 'bg-[#F3EFE8] text-[#7D7162]'
+                      }`}
+                    >
+                      {modules.aaEnabled && eventExpensesCount > 0
+                        ? '已有账单'
+                        : canCoEdit && event.aaLocked && !isAdmin
+                        ? '已锁定'
+                        : modules.aaEnabled
+                        ? '已开启'
+                        : '点击开启'}
+                    </span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* TAB 1: RSVP (Collapsible My Status Bar + Front-loaded Attendees & Inline Comments/Logs) */}
+          {activeTab === 'rsvp' && (
+            <div className="space-y-4">
+              {myRsvp && !isEditingRsvp ? (
+                <div
+                  className={`rounded-2xl border px-3.5 py-2.5 flex items-center justify-between gap-2.5 flex-wrap ${
+                    myRsvp.response === 'going'
+                      ? 'bg-[#ECF8F3] border-[#69C8A0] text-[#166047]'
+                      : myRsvp.response === 'maybe'
+                      ? 'bg-[#FEF6E4] border-[#ECC774] text-[#8F5910]'
+                      : 'bg-[#F3EFE8] border-[#D3CABC] text-[#5C5347]'
+                  }`}
+                >
+                  <div className="flex items-center gap-2 min-w-0 text-xs flex-wrap">
+                    <span className="font-bold shrink-0">
+                      {myRsvp.response === 'going'
+                        ? '🙋 我已报：参加'
+                        : myRsvp.response === 'maybe'
+                        ? '🤔 我已报：待定'
+                        : '😢 我已报：暂不去'}
+                    </span>
+                    <span className="opacity-90 truncate">
+                      {[
+                        myRsvp.response !== 'cant' && myRsvp.arrivalMode === 'full' ? '全程' : '',
+                        myRsvp.response !== 'cant' && (myRsvp.arrivalMode === 'late' || myRsvp.arrivalMode === 'both')
+                          ? `约${myRsvp.lateTime || ''}到`
+                          : '',
+                        myRsvp.response !== 'cant' && (myRsvp.arrivalMode === 'early_leave' || myRsvp.arrivalMode === 'both')
+                          ? `约${myRsvp.leaveTime || ''}走`
+                          : '',
+                        myRsvp.response !== 'cant' && myRsvp.plusOnes > 0 ? `+${myRsvp.plusOnes}人` : '',
+                        myRsvp.note ? `“${myRsvp.note}”` : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isArchived}
+                    onClick={() => setIsEditingRsvp(true)}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-[#FF7340] text-white text-xs font-bold hover:bg-[#EB612E] shadow-xs cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed shrink-0"
+                  >
+                    ✏️ 更新报名
+                  </button>
+                </div>
+              ) : (
+                <div className="scrapbook-card rounded-3xl p-4 space-y-3 ring-1 ring-[#F7C5A8]">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-sm font-bold text-[#2D2A26]">
+                      {myRsvp ? '更新我的报名与到离时间' : '我的报名与到离时间'}
+                    </div>
+                    {myRsvp ? (
+                      <button
+                        type="button"
+                        onClick={() => setIsEditingRsvp(false)}
+                        className="text-xs text-[#7D7162] hover:text-[#2D2A26] px-2 py-1 rounded-lg hover:bg-[#F3EFE8] cursor-pointer"
+                      >
+                        收起取消
+                      </button>
+                    ) : (
+                      <span className="text-[11px] px-2 py-0.5 rounded-full bg-[#FFF0E8] text-[#C8532B] font-semibold">
+                        提交后自动折叠
+                      </span>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    {(
+                      [
+                        ['going', '🙋 参加', 'bg-[#ECF8F3] border-[#69C8A0] text-[#166047]'],
+                        ['maybe', '🤔 待定', 'bg-[#FEF6E4] border-[#ECC774] text-[#8F5910]'],
+                        ['cant', '😢 不去', 'bg-[#F3EFE8] border-[#D3CABC] text-[#6B6155]'],
+                      ] as const
+                    ).map(([val, label, cls]) => (
+                      <button
+                        key={val}
+                        type="button"
+                        onClick={() => setRsvpResp(val)}
+                        className={`py-2.5 rounded-2xl text-xs font-bold border transition cursor-pointer ${
+                          rsvpResp === val ? `${cls} ring-1 ring-current` : 'bg-[#FAF8F4] border-[#EDE6DA] text-[#7D7162]'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {rsvpResp !== 'cant' && (
+                    <>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                        {(
+                          [
+                            ['full', '全程在'],
+                            ['late', '会晚到'],
+                            ['early_leave', '提前走'],
+                            ['both', '晚到+早走'],
+                          ] as const
+                        ).map(([mode, label]) => (
+                          <button
+                            key={mode}
+                            type="button"
+                            onClick={() => setArrivalMode(mode)}
+                            className={`py-2 rounded-xl text-xs font-medium border cursor-pointer ${
+                              arrivalMode === mode
+                                ? 'bg-[#FFF0E8] border-[#FF7340] text-[#C8532B]'
+                                : 'bg-[#FAF8F4] border-[#EDE6DA] text-[#6B6155]'
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                        {(arrivalMode === 'late' || arrivalMode === 'both') && (
+                          <label className="block">
+                            <span className="text-[11px] text-[#7D7162]">预计到达</span>
+                            <input
+                              type="time"
+                              value={lateTime}
+                              onChange={(e) => setLateTime(e.target.value)}
+                              className="mt-1 w-full rounded-xl border border-[#E5DDD0] bg-[#FAF8F4] px-2.5 py-1.5 text-xs"
+                            />
+                          </label>
+                        )}
+                        {(arrivalMode === 'early_leave' || arrivalMode === 'both') && (
+                          <label className="block">
+                            <span className="text-[11px] text-[#7D7162]">预计离开</span>
+                            <input
+                              type="time"
+                              value={leaveTime}
+                              onChange={(e) => setLeaveTime(e.target.value)}
+                              className="mt-1 w-full rounded-xl border border-[#E5DDD0] bg-[#FAF8F4] px-2.5 py-1.5 text-xs"
+                            />
+                          </label>
+                        )}
+                        <label className="block">
+                          <span className="text-[11px] text-[#7D7162]">带家属/朋友 (+N)</span>
+                          <input
+                            type="number"
+                            min={0}
+                            max={10}
+                            value={plusOnes}
+                            onChange={(e) => setPlusOnes(Number(e.target.value))}
+                            className="mt-1 w-full rounded-xl border border-[#E5DDD0] bg-[#FAF8F4] px-2.5 py-1.5 text-xs"
+                          />
+                        </label>
+                      </div>
+                    </>
+                  )}
+
+                  <input
+                    type="text"
+                    maxLength={200}
+                    value={rsvpNote}
+                    onChange={(e) => setRsvpNote(e.target.value)}
+                    placeholder="一句话备注（例如：不吃香菜 / 晚点带冰块过来）"
+                    className="w-full rounded-xl border border-[#E5DDD0] bg-[#FAF8F4] px-3 py-2 text-xs"
+                  />
+
+                  <button
+                    type="button"
+                    onClick={handleSaveRsvp}
+                    disabled={savingRsvp || event.status === 'archived'}
+                    className="w-full py-2.5 rounded-2xl bg-[#FF7340] text-white text-xs font-bold hover:bg-[#EB612E] disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    {event.status === 'archived' ? '活动已归档（只读）' : savingRsvp ? '保存中...' : myRsvp ? '保存并收起' : '提交报名（保存后折叠）'}
+                  </button>
+                </div>
+              )}
+
+              {/* Front-loaded Compact Attendees List */}
+              <div className="scrapbook-card rounded-3xl p-4 space-y-2.5">
                 <div className="flex items-center justify-between text-xs">
                   <span className="font-bold text-[#2D2A26]">
                     报名名单（{goingHeadcount} 参加 · {maybeRsvps.length} 待定 · {cantRsvps.length} 不去）
@@ -1087,11 +1640,11 @@ export function EventDetailDrawer({
                 {scopedRsvps.length === 0 ? (
                   <p className="text-xs text-[#8E8273] text-center py-3">还没有人报名，快来抢沙发～</p>
                 ) : (
-                  <div className="space-y-2">
+                  <div className="grid sm:grid-cols-2 gap-2">
                     {[...goingRsvps, ...maybeRsvps, ...cantRsvps].map((r) => {
                       const m = membersById[r.memberId];
                       return (
-                        <div key={r.id} className="flex items-start justify-between gap-2 rounded-2xl bg-[#FAF8F4] px-3 py-2.5 border border-[#EFE9DF]">
+                        <div key={r.id} className="flex items-start justify-between gap-2 rounded-2xl bg-[#FAF8F4] px-3 py-2 border border-[#EFE9DF]">
                           <div className="flex items-start gap-2.5 min-w-0">
                             <span
                               className="w-7 h-7 rounded-full flex items-center justify-center text-sm text-white shrink-0"
@@ -1101,7 +1654,10 @@ export function EventDetailDrawer({
                             </span>
                             <div className="min-w-0">
                               <div className="flex items-center gap-1.5 flex-wrap text-xs">
-                                <span className="font-bold text-[#2D2A26]">{m?.nickname || '朋友'}</span>
+                                <span className="font-bold text-[#2D2A26]">
+                                  {m?.nickname || '朋友'}
+                                  {r.memberId === currentUid ? '（我）' : ''}
+                                </span>
                                 {r.plusOnes > 0 && (
                                   <span className="px-1.5 py-0.5 rounded bg-[#FFF0E8] text-[#C8532B] text-[10px] font-bold">
                                     +{r.plusOnes}
@@ -1125,12 +1681,114 @@ export function EventDetailDrawer({
                                   </span>
                                 )}
                               </div>
-                              {r.note && <p className="text-[11px] text-[#6B6155] mt-0.5">{r.note}</p>}
+                              {r.note && <p className="text-[11px] text-[#6B6155] mt-0.5 break-words">{r.note}</p>}
                             </div>
                           </div>
                         </div>
                       );
                     })}
+                  </div>
+                )}
+              </div>
+
+              {/* Front-loaded Inline Comments & Activity Stream */}
+              <div className="scrapbook-card rounded-3xl p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-[#2D2A26]">
+                    评论与共编动态（{scopedComments.length} 条评论 · {scopedLogs.length} 条动态）
+                  </span>
+                  {(scopedComments.length > 4 || scopedLogs.length > 5) && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('chat')}
+                      className="text-xs font-semibold text-[#FF7340] hover:underline cursor-pointer shrink-0"
+                    >
+                      查看全部 →
+                    </button>
+                  )}
+                </div>
+
+                <form onSubmit={handleAddComment} className="flex gap-2">
+                  <input
+                    type="text"
+                    maxLength={1000}
+                    value={commentText}
+                    onChange={(e) => setCommentText(e.target.value)}
+                    placeholder="补充留言、提醒晚到路线或聊聊想法～"
+                    className="flex-1 min-w-0 rounded-xl border border-[#E5DDD0] bg-[#FAF8F4] px-3 py-2 text-xs"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!commentText.trim() || event.status === 'archived'}
+                    className="px-3.5 py-2 rounded-xl bg-[#2D2A26] text-white text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed shrink-0 cursor-pointer"
+                  >
+                    发送
+                  </button>
+                </form>
+
+                {scopedComments.length > 0 && (
+                  <div className="space-y-2">
+                    {scopedComments.slice(-4).map((c) => {
+                      const author = membersById[c.authorId];
+                      return (
+                        <div key={c.id} className="rounded-2xl bg-[#FAF8F4] border border-[#EFE9DF] px-3 py-2 flex items-start gap-2.5 text-xs">
+                          <span
+                            className="w-6 h-6 rounded-full flex items-center justify-center text-xs text-white shrink-0"
+                            style={{ backgroundColor: author?.avatarColor || '#9575CD' }}
+                          >
+                            {author?.avatarEmoji || '💬'}
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-bold text-[#2D2A26]">{author?.nickname || '朋友'}</span>
+                              <span className="text-[11px] text-[#8E8273] shrink-0">
+                                {c.createdAt?.toDate ? c.createdAt.toDate().toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : ''}
+                              </span>
+                            </div>
+                            <p className="text-[#4A4239] mt-0.5 whitespace-pre-wrap break-words">{c.content}</p>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {scopedLogs.length > 0 && (
+                  <div className="pt-2 border-t border-dashed border-[#EFE7DB] space-y-1.5">
+                    <div className="text-[11px] font-semibold text-[#7D7162]">最近动态留痕</div>
+                    <div className="space-y-1.5 text-[11px]">
+                      {scopedLogs.slice(0, 5).map((log) => {
+                        const isEditLog =
+                          log.actionType === 'event_updated' ||
+                          log.actionType === 'event_locked' ||
+                          log.actionType === 'event_lock';
+                        return (
+                          <div
+                            key={log.id}
+                            className={`px-3 py-2 rounded-xl border flex items-center justify-between gap-2 ${
+                              isEditLog
+                                ? 'bg-[#FFFBEB] border-[#FCD34D] text-[#92400E]'
+                                : 'bg-[#FAF8F4] border-[#EFE9DF] text-[#6B6155]'
+                            }`}
+                          >
+                            <span className="min-w-0">
+                              {isEditLog && (
+                                <span className="inline-block px-1.5 py-0.5 mr-1 rounded bg-[#F59E0B] text-white font-bold text-[10px]">
+                                  ✏️ 活动编辑
+                                </span>
+                              )}
+                              <strong className="font-semibold mr-1">
+                                [{membersById[log.actorMemberId]?.nickname || '成员'}]
+                              </strong>
+                              {log.summary}
+                            </span>
+                            <span className="opacity-75 shrink-0">
+                              {log.createdAt?.toDate ? log.createdAt.toDate().toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : ''}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
                   </div>
                 )}
               </div>
@@ -1205,9 +1863,10 @@ export function EventDetailDrawer({
 
                 <button
                   type="submit"
-                  className="w-full py-2.5 rounded-2xl bg-[#1D6FA5] text-white text-xs font-bold cursor-pointer"
+                  disabled={event.status === 'archived'}
+                  className="w-full py-2.5 rounded-2xl bg-[#1D6FA5] text-white text-xs font-bold cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 >
-                  发布拼车信息
+                  {event.status === 'archived' ? '活动已归档（只读）' : '发布拼车信息'}
                 </button>
               </form>
 
@@ -1222,7 +1881,7 @@ export function EventDetailDrawer({
                     const used = c.passengers.reduce((s, p) => s + (p.seats || 1), 0);
                     const left = Math.max(0, c.totalSeats - used);
                     const iJoined = c.passengers.some((p) => p.memberId === currentUid);
-                    const canDelete = c.driverId === currentUid || isAdmin;
+                    const canDelete = isAdmin || (!isArchived && c.driverId === currentUid && c.passengers.length === 0);
 
                     return (
                       <div key={c.id} className="scrapbook-card rounded-2xl p-3.5 space-y-2">
@@ -1249,9 +1908,9 @@ export function EventDetailDrawer({
                             {c.type === 'offer' && c.driverId !== currentUid && (
                               <button
                                 type="button"
-                                disabled={seatBusy === c.id || (!iJoined && left <= 0)}
+                                disabled={seatBusy === c.id || (!iJoined && left <= 0) || (isArchived && !isAdmin)}
                                 onClick={() => handleSeatAction(c.id, iJoined ? 'leave' : 'join')}
-                                className={`px-3 py-1.5 rounded-full text-xs font-semibold cursor-pointer disabled:opacity-50 ${
+                                className={`px-3 py-1.5 rounded-full text-xs font-semibold cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                                   iJoined
                                     ? 'bg-[#F3EFE8] text-[#5C5347]'
                                     : 'bg-[#1D6FA5] text-white'
@@ -1263,14 +1922,19 @@ export function EventDetailDrawer({
                             {c.type === 'request' && c.driverId !== currentUid && (
                               <button
                                 type="button"
-                                disabled={seatBusy === c.id}
+                                disabled={seatBusy === c.id || (isArchived && !isAdmin)}
                                 onClick={() => handleSeatAction(c.id, iJoined ? 'unclaim' : 'claim')}
-                                className={`px-3 py-1.5 rounded-full text-xs font-semibold cursor-pointer ${
+                                className={`px-3 py-1.5 rounded-full text-xs font-semibold cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                                   iJoined ? 'bg-[#F3EFE8] text-[#5C5347]' : 'bg-[#FF7340] text-white'
                                 }`}
                               >
                                 {iJoined ? '取消接单' : '我可以顺路接'}
                               </button>
+                            )}
+                            {!isArchived && !isAdmin && c.driverId === currentUid && c.passengers.length > 0 && (
+                              <span className="text-[10px] px-2 py-0.5 rounded-full bg-[#F3EFE8] text-[#8E8273]">
+                                已有占座
+                              </span>
                             )}
                             {canDelete && (
                               <button
@@ -1331,7 +1995,8 @@ export function EventDetailDrawer({
                 />
                 <button
                   type="submit"
-                  className="inline-flex items-center justify-center gap-1 px-4 py-2 rounded-xl bg-[#6A3EC8] text-white text-xs font-bold shrink-0 cursor-pointer"
+                  disabled={event.status === 'archived'}
+                  className="inline-flex items-center justify-center gap-1 px-4 py-2 rounded-xl bg-[#6A3EC8] text-white text-xs font-bold shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   <Plus className="w-3.5 h-3.5" /> 添加
                 </button>
@@ -1346,9 +2011,9 @@ export function EventDetailDrawer({
                   scopedChecklist.map((item) => {
                     const meta = CHECKLIST_CATEGORY_META[item.category] || CHECKLIST_CATEGORY_META.other;
                     const isMine = item.ownerMemberId === currentUid;
-                    const canToggleDone = isMine || item.createdBy === currentUid || isAdmin;
+                    const canToggleDone = isMine || !item.ownerMemberId || isAdmin;
                     const canClaim = !item.ownerMemberId || isMine || isAdmin;
-                    const canDelete = item.createdBy === currentUid || isAdmin;
+                    const canDelete = isAdmin || (!isArchived && item.createdBy === currentUid && (!item.ownerMemberId || isMine));
 
                     return (
                       <div
@@ -1358,9 +2023,9 @@ export function EventDetailDrawer({
                         <div className="flex items-center gap-2.5 min-w-0">
                           <button
                             type="button"
-                            disabled={!canToggleDone}
+                            disabled={!canToggleDone || (event.status === 'archived' && !isAdmin)}
                             onClick={() => handleToggleChecklistDone(item)}
-                            className={`w-5 h-5 rounded-md border flex items-center justify-center shrink-0 cursor-pointer disabled:opacity-40 ${
+                            className={`w-5 h-5 rounded-md border flex items-center justify-center shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
                               item.isDone
                                 ? 'bg-[#1E7A5B] border-[#1E7A5B] text-white'
                                 : 'bg-white border-[#D6CCBD]'
@@ -1384,14 +2049,15 @@ export function EventDetailDrawer({
                           {canClaim && (
                             <button
                               type="button"
+                              disabled={event.status === 'archived' && !isAdmin}
                               onClick={() => handleClaimChecklist(item)}
-                              className={`px-2.5 py-1 rounded-full text-[11px] font-semibold cursor-pointer ${
-                                isMine
+                              className={`px-2.5 py-1 rounded-full text-[11px] font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                                item.ownerMemberId
                                   ? 'bg-[#F3EFE8] text-[#5C5347]'
                                   : 'bg-[#F2ECFE] text-[#6A3EC8]'
                               }`}
                             >
-                              {isMine ? '放弃' : '我来带'}
+                              {item.ownerMemberId ? (isMine ? '放弃' : '释放') : '我来带'}
                             </button>
                           )}
                           {canDelete && (
@@ -1415,14 +2081,14 @@ export function EventDetailDrawer({
           {/* TAB 4: AA Expense & Settlement */}
           {activeTab === 'aa' && (
             <div className="space-y-4">
-              {!event.aaEnabled ? (
+              {!event.aaEnabled && scopedExpenses.length === 0 ? (
                 <div className="scrapbook-card rounded-3xl p-6 text-center space-y-3">
                   <div className="text-3xl">🧾</div>
                   <div className="font-bold text-sm text-[#2D2A26]">本场活动暂未开启 AA 记账</div>
                   <p className="text-xs text-[#8E8273]">
                     线上打游戏等零花费活动默认保持清爽；如果涉及民宿、雪票、聚餐或油费，可一键开启自动算账。
                   </p>
-                  {(!event.aaLocked && event.status === 'active') || isAdmin ? (
+                  {!isArchived && (!event.aaLocked || isAdmin) ? (
                     <button
                       type="button"
                       onClick={handleEnableAa}
@@ -1432,12 +2098,27 @@ export function EventDetailDrawer({
                     </button>
                   ) : (
                     <p className="text-[11px] text-[#92400E] bg-[#FEF3C7] inline-block px-3 py-1 rounded-full">
-                      {event.status === 'archived' ? '活动已归档，如需开启请联系管理员' : '账单设置已锁定，如需开启请联系发起人或管理员'}
+                      {isArchived ? '活动已归档，恢复后可开启记账' : '账单设置已锁定，如需开启请联系发起人或管理员'}
                     </p>
                   )}
                 </div>
               ) : (
                 <>
+                  {!event.aaEnabled && scopedExpenses.length > 0 && (
+                    <div className="rounded-2xl bg-[#FFFBEB] border border-[#F59E0B] px-3.5 py-2.5 flex items-center justify-between gap-2 flex-wrap text-xs text-[#92400E]">
+                      <span>当前已隐藏新增 AA 记账，以下为历史账单与待结清方案（只读）。</span>
+                      {!isArchived && (!event.aaLocked || isAdmin) && (
+                        <button
+                          type="button"
+                          onClick={handleEnableAa}
+                          className="px-3 py-1 rounded-full bg-[#FF7340] text-white text-[11px] font-bold cursor-pointer shrink-0"
+                        >
+                          重新开启 AA 记账
+                        </button>
+                      )}
+                    </div>
+                  )}
+
                   {/* Totals Header */}
                   <div className="scrapbook-card rounded-3xl p-4 space-y-3">
                     <div className="flex items-center justify-between">
@@ -1452,7 +2133,7 @@ export function EventDetailDrawer({
                         >
                           复制结算单
                         </button>
-                        {canManageLock && (
+                        {!isArchived && canManageLock && (
                           <button
                             type="button"
                             onClick={handleToggleAaLock}
@@ -1493,7 +2174,6 @@ export function EventDetailDrawer({
                           const docId = `${event.id}_${effectiveOcc}_${t.fromMemberId}_${t.toMemberId}`;
                           const rec = scopedSettlements.find((s) => s.id === docId);
                           const status: SettlementStatus = rec?.status || 'pending';
-                          const isParty = t.fromMemberId === currentUid || t.toMemberId === currentUid || isAdmin;
                           return (
                             <div
                               key={docId}
@@ -1528,7 +2208,7 @@ export function EventDetailDrawer({
                                 >
                                   {status === 'confirmed' ? '已结清' : status === 'sent' ? '已转出' : '待转账'}
                                 </span>
-                                {(t.fromMemberId === currentUid || isAdmin) && status === 'pending' && (
+                                {(t.fromMemberId === currentUid || isAdmin) && status === 'pending' && (!isArchived || isAdmin) && (event.aaEnabled || isAdmin) && (
                                   <button
                                     type="button"
                                     onClick={() => handleSettlementStatus(t.fromMemberId, t.toMemberId, t.amountCents, 'sent')}
@@ -1537,14 +2217,25 @@ export function EventDetailDrawer({
                                     标记已转
                                   </button>
                                 )}
-                                {(t.toMemberId === currentUid || isAdmin) && status === 'sent' && (
-                                  <button
-                                    type="button"
-                                    onClick={() => handleSettlementStatus(t.fromMemberId, t.toMemberId, rec?.amountCents ?? t.amountCents, 'confirmed')}
-                                    className="text-[10px] px-2 py-0.5 rounded-full bg-[#1E7A5B] text-white cursor-pointer"
-                                  >
-                                    确认收款
-                                  </button>
+                                {(t.toMemberId === currentUid || isAdmin) && status === 'sent' && (!isArchived || isAdmin) && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleSettlementStatus(t.fromMemberId, t.toMemberId, rec?.amountCents ?? t.amountCents, 'pending')}
+                                      className="text-[10px] px-2 py-0.5 rounded-full bg-white border border-[#E5DDD0] text-[#6B6155] cursor-pointer"
+                                    >
+                                      退回重核
+                                    </button>
+                                    {(event.aaEnabled || isAdmin) && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleSettlementStatus(t.fromMemberId, t.toMemberId, rec?.amountCents ?? t.amountCents, 'confirmed')}
+                                        className="text-[10px] px-2 py-0.5 rounded-full bg-[#1E7A5B] text-white cursor-pointer"
+                                      >
+                                        确认收款
+                                      </button>
+                                    )}
+                                  </>
                                 )}
                               </div>
                             </div>
@@ -1552,10 +2243,56 @@ export function EventDetailDrawer({
                         })}
                       </div>
                     )}
+
+                    {/* Orphaned sent settlements after expense mutations */}
+                    {(() => {
+                      const activeIds = new Set(
+                        aaResult.transfers.map((t) => `${event.id}_${effectiveOcc}_${t.fromMemberId}_${t.toMemberId}`)
+                      );
+                      const orphaned = scopedSettlements.filter(
+                        (s) => s.status === 'sent' && !activeIds.has(s.id)
+                      );
+                      if (orphaned.length === 0) return null;
+                      return (
+                        <div className="space-y-1.5 pt-2 border-t border-dashed border-[#EFE7DB]">
+                          <div className="text-xs font-semibold text-[#92400E]">账单变动后的待核销记录：</div>
+                          {orphaned.map((rec) => (
+                            <div
+                              key={rec.id}
+                              className="flex items-center justify-between gap-2 rounded-xl bg-[#FFFBEB] border border-[#FCD34D] px-3 py-2 text-xs"
+                            >
+                              <div className="min-w-0">
+                                <span className="font-bold text-[#2D2A26]">
+                                  {membersById[rec.fromMemberId]?.nickname || '朋友'}
+                                </span>
+                                <span className="text-[#8E8273] mx-1">→</span>
+                                <span className="font-bold text-[#2D2A26]">
+                                  {membersById[rec.toMemberId]?.nickname || '朋友'}
+                                </span>
+                                <span className="ml-2 font-extrabold text-[#92400E]">
+                                  {formatYuan(rec.amountCents)}
+                                </span>
+                              </div>
+                              {(rec.toMemberId === currentUid || isAdmin) && (!isArchived || isAdmin) && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleSettlementStatus(rec.fromMemberId, rec.toMemberId, rec.amountCents, 'pending')
+                                  }
+                                  className="text-[10px] px-2 py-0.5 rounded-full bg-white border border-[#E5DDD0] text-[#6B6155] cursor-pointer shrink-0"
+                                >
+                                  退回重核
+                                </button>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   {/* Add Expense Form */}
-                  {(!event.aaLocked || isAdmin) && (
+                  {((!isArchived && event.aaEnabled && !event.aaLocked) || isAdmin) && (
                     <form onSubmit={handleAddExpense} className="scrapbook-card rounded-3xl p-4 space-y-3">
                       <div className="text-xs font-bold text-[#2D2A26]">记一笔垫付支出</div>
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -1657,7 +2394,7 @@ export function EventDetailDrawer({
                       const em = EXPENSE_CATEGORY_META[exp.category] || EXPENSE_CATEGORY_META.other;
                       const canDel =
                         isAdmin ||
-                        (!event.aaLocked && (exp.createdBy === currentUid || exp.payerMemberId === currentUid));
+                        (!isArchived && !event.aaLocked && (exp.createdBy === currentUid || exp.payerMemberId === currentUid));
                       return (
                         <div
                           key={exp.id}
@@ -1707,17 +2444,17 @@ export function EventDetailDrawer({
                 />
                 <button
                   type="submit"
-                  disabled={!commentText.trim()}
-                  className="px-4 py-2 rounded-full bg-[#2D2A26] text-white text-xs font-semibold disabled:opacity-50 cursor-pointer"
+                  disabled={!commentText.trim() || event.status === 'archived'}
+                  className="px-4 py-2 rounded-full bg-[#2D2A26] text-white text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                 >
-                  发布评论
+                  {event.status === 'archived' ? '活动已归档（只读）' : '发布评论'}
                 </button>
               </form>
 
               <div className="space-y-2">
                 {scopedComments.map((c) => {
                   const author = membersById[c.authorId];
-                  const canDel = c.authorId === currentUid || isAdmin;
+                  const canDel = isAdmin || (!isArchived && c.authorId === currentUid);
                   return (
                     <div key={c.id} className="scrapbook-card rounded-2xl p-3 flex items-start justify-between gap-2 text-xs">
                       <div className="flex items-start gap-2.5 min-w-0">
@@ -1749,20 +2486,38 @@ export function EventDetailDrawer({
               {scopedLogs.length > 0 && (
                 <div className="pt-2 space-y-1.5">
                   <div className="text-xs font-bold text-[#8E8273]">共编动态留痕</div>
-                  <div className="rounded-2xl bg-white/70 border border-[#EDE6DA] divide-y divide-[#F3EDE4] text-[11px] text-[#6B6155]">
-                    {scopedLogs.slice(0, 15).map((log) => (
-                      <div key={log.id} className="px-3 py-2 flex items-center justify-between gap-2">
-                        <span>
-                          <strong className="font-semibold text-[#3F3A33] mr-1">
-                            [{membersById[log.actorMemberId]?.nickname || '成员'}]
-                          </strong>
-                          {log.summary}
-                        </span>
-                        <span className="text-[#A69A8B] shrink-0">
-                          {log.createdAt?.toDate ? log.createdAt.toDate().toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : ''}
-                        </span>
-                      </div>
-                    ))}
+                  <div className="space-y-1.5 text-[11px]">
+                    {scopedLogs.slice(0, 15).map((log) => {
+                      const isEditLog =
+                        log.actionType === 'event_updated' ||
+                        log.actionType === 'event_locked' ||
+                        log.actionType === 'event_lock';
+                      return (
+                        <div
+                          key={log.id}
+                          className={`px-3 py-2 rounded-xl border flex items-center justify-between gap-2 ${
+                            isEditLog
+                              ? 'bg-[#FFFBEB] border-[#FCD34D] text-[#92400E]'
+                              : 'bg-white/70 border-[#EDE6DA] text-[#6B6155]'
+                          }`}
+                        >
+                          <span className="min-w-0">
+                            {isEditLog && (
+                              <span className="inline-block px-1.5 py-0.5 mr-1 rounded bg-[#F59E0B] text-white font-bold text-[10px]">
+                                ✏️ 活动编辑
+                              </span>
+                            )}
+                            <strong className="font-semibold mr-1">
+                              [{membersById[log.actorMemberId]?.nickname || '成员'}]
+                            </strong>
+                            {log.summary}
+                          </span>
+                          <span className="opacity-75 shrink-0">
+                            {log.createdAt?.toDate ? log.createdAt.toDate().toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : ''}
+                          </span>
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
               )}

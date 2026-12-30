@@ -5,7 +5,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { initializeApp, getApps } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
-import { getFirestore, FieldValue, Timestamp } from 'firebase-admin/firestore';
+import { getFirestore, FieldPath, FieldValue, Timestamp } from 'firebase-admin/firestore';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -25,7 +25,36 @@ const db = getFirestore(adminApp, firebaseConfig.firestoreDatabaseId);
 
 const app = express();
 app.disable('x-powered-by');
+app.set('trust proxy', 1);
 app.use(express.json({ limit: '100kb' }));
+
+const invitePreviewHits = new Map();
+const INVITE_PREVIEW_WINDOW_MS = 60_000;
+const INVITE_PREVIEW_MAX_HITS = 30;
+
+function checkInvitePreviewRateLimit(ip) {
+  const key = String(ip || 'unknown');
+  const now = Date.now();
+  if (invitePreviewHits.size > 1000) {
+    for (const [k, stamps] of invitePreviewHits.entries()) {
+      const fresh = stamps.filter((t) => now - t < INVITE_PREVIEW_WINDOW_MS);
+      if (fresh.length === 0) {
+        invitePreviewHits.delete(k);
+      } else {
+        invitePreviewHits.set(k, fresh);
+      }
+    }
+  }
+  const existing = invitePreviewHits.get(key) || [];
+  const fresh = existing.filter((t) => now - t < INVITE_PREVIEW_WINDOW_MS);
+  if (fresh.length >= INVITE_PREVIEW_MAX_HITS) {
+    invitePreviewHits.set(key, fresh);
+    return false;
+  }
+  fresh.push(now);
+  invitePreviewHits.set(key, fresh);
+  return true;
+}
 
 const INVITE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const AVATAR_COLORS = ['#FF8A65', '#4DB6AC', '#64B5F6', '#9575CD', '#F06292', '#FFB74D', '#81C784', '#A1887F'];
@@ -42,6 +71,17 @@ function generateInviteCode(len = 8) {
 function cleanStr(value, maxLen) {
   if (typeof value !== 'string') return '';
   return value.trim().slice(0, maxLen);
+}
+
+function isValidDocId(val) {
+  return (
+    typeof val === 'string' &&
+    val.length >= 1 &&
+    val.length <= 128 &&
+    val !== '.' &&
+    val !== '..' &&
+    !val.includes('/')
+  );
 }
 
 function cleanHexColor(value, seed) {
@@ -157,6 +197,8 @@ async function seedDemoData(circleId, ownerUid, ownerNickname) {
     editPolicy: 'all_members',
     isLocked: false,
     isPinned: true,
+    carpoolEnabled: true,
+    checklistEnabled: true,
     aaEnabled: true,
     aaLocked: false,
     status: 'active',
@@ -183,6 +225,8 @@ async function seedDemoData(circleId, ownerUid, ownerNickname) {
     editPolicy: 'all_members',
     isLocked: false,
     isPinned: false,
+    carpoolEnabled: false,
+    checklistEnabled: false,
     aaEnabled: false,
     aaLocked: false,
     status: 'active',
@@ -213,6 +257,8 @@ async function seedDemoData(circleId, ownerUid, ownerNickname) {
     editPolicy: 'all_members',
     isLocked: false,
     isPinned: false,
+    carpoolEnabled: true,
+    checklistEnabled: true,
     aaEnabled: true,
     aaLocked: false,
     status: 'active',
@@ -358,6 +404,149 @@ async function seedDemoData(circleId, ownerUid, ownerNickname) {
   await batch.commit();
 }
 
+async function migrateCircleInviteIfNeeded(tx, circleRef, circle, nowTs) {
+  const secretRef = circleRef.collection('adminSecrets').doc('invite');
+  const secretSnap = await tx.get(secretRef);
+  if (secretSnap.exists) {
+    const secret = secretSnap.data();
+    if ('inviteCode' in circle || 'inviteEnabled' in circle) {
+      tx.update(circleRef, {
+        inviteCode: FieldValue.delete(),
+        inviteEnabled: FieldValue.delete(),
+      });
+    }
+    return secret;
+  }
+  if (typeof circle.inviteCode === 'string' && circle.inviteCode) {
+    const secret = {
+      inviteCode: circle.inviteCode,
+      inviteEnabled: circle.inviteEnabled !== false,
+      updatedAt: nowTs,
+    };
+    tx.set(secretRef, secret);
+    tx.update(circleRef, {
+      inviteCode: FieldValue.delete(),
+      inviteEnabled: FieldValue.delete(),
+    });
+    return secret;
+  }
+  if ('inviteCode' in circle || 'inviteEnabled' in circle) {
+    tx.update(circleRef, {
+      inviteCode: FieldValue.delete(),
+      inviteEnabled: FieldValue.delete(),
+    });
+  }
+  return null;
+}
+
+async function migrateLegacyCircleInvites() {
+  const maxAttempts = 3;
+  let lastErr = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      const nowTs = Timestamp.now();
+      let lastDoc = null;
+      while (true) {
+        let query = db.collection('circles').orderBy(FieldPath.documentId()).limit(200);
+        if (lastDoc) query = query.startAfter(lastDoc);
+        const snap = await query.get();
+        if (snap.empty) break;
+        for (const d of snap.docs) {
+          const data = d.data();
+          if ('inviteCode' in data || 'inviteEnabled' in data) {
+            await db.runTransaction(async (tx) => {
+              const fresh = await tx.get(d.ref);
+              if (!fresh.exists) return;
+              await migrateCircleInviteIfNeeded(tx, d.ref, fresh.data(), nowTs);
+            });
+          }
+        }
+        if (snap.size < 200) break;
+        lastDoc = snap.docs[snap.docs.length - 1];
+      }
+
+      // Post-migration verification scan
+      let verifyLastDoc = null;
+      while (true) {
+        let vQuery = db.collection('circles').orderBy(FieldPath.documentId()).limit(200);
+        if (verifyLastDoc) vQuery = vQuery.startAfter(verifyLastDoc);
+        const vSnap = await vQuery.get();
+        if (vSnap.empty) break;
+        for (const d of vSnap.docs) {
+          const data = d.data();
+          if ('inviteCode' in data || 'inviteEnabled' in data) {
+            throw new Error(`Circle ${d.id} still retains legacy root invite fields after migration`);
+          }
+        }
+        if (vSnap.size < 200) break;
+        verifyLastDoc = vSnap.docs[vSnap.docs.length - 1];
+      }
+      return;
+    } catch (err) {
+      lastErr = err;
+      console.error(`Legacy invite migration attempt ${attempt}/${maxAttempts} failed:`, err);
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 1000 * attempt));
+      }
+    }
+  }
+  throw lastErr || new Error('Legacy invite migration failed');
+}
+
+// GET /api/invites/:code — Rate-limited, non-PII invite preview for pre-login onboarding
+app.get('/api/invites/:code', async (req, res) => {
+  try {
+    if (!checkInvitePreviewRateLimit(req.ip)) {
+      return res.status(429).json({ valid: false, error: '查询过于频繁，请稍后再试' });
+    }
+    const rawCode = cleanStr(req.params.code, 24).toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (rawCode.length < 6 || rawCode.length > 16) {
+      return res.status(400).json({ valid: false, error: '邀请口令格式无效' });
+    }
+
+    const inviteSnap = await db.collection('circleInvites').doc(rawCode).get();
+    if (!inviteSnap.exists) {
+      return res.status(404).json({ valid: false, error: '邀请口令不存在或已失效，请向圈主确认' });
+    }
+    const invite = inviteSnap.data();
+    if (!invite.enabled || !isValidDocId(invite.circleId)) {
+      return res.status(403).json({ valid: false, error: '该邀请口令已被圈主停用' });
+    }
+
+    const circleRef = db.collection('circles').doc(invite.circleId);
+    const nowTs = Timestamp.now();
+    const preview = await db.runTransaction(async (tx) => {
+      const circleSnap = await tx.get(circleRef);
+      if (!circleSnap.exists) {
+        return { status: 404, error: '对应圈子不存在' };
+      }
+      const circle = circleSnap.data();
+      const secret = await migrateCircleInviteIfNeeded(tx, circleRef, circle, nowTs);
+      if (!secret || secret.inviteEnabled === false || secret.inviteCode !== rawCode) {
+        return { status: 403, error: '该邀请口令已失效或停用' };
+      }
+      return {
+        status: 200,
+        circleName: circle.name,
+        memberCount: Array.isArray(circle.memberIds) ? circle.memberIds.length : 0,
+      };
+    });
+
+    if (preview.error) {
+      return res.status(preview.status).json({ valid: false, error: preview.error });
+    }
+    return res.json({
+      valid: true,
+      inviteCode: rawCode,
+      circleName: preview.circleName,
+      memberCount: preview.memberCount,
+    });
+  } catch (err) {
+    console.error('Invite preview error:', err);
+    return res.status(500).json({ valid: false, error: '查询邀请口令失败，请稍后重试' });
+  }
+});
+
 // POST /api/circles — create a new circle
 app.post('/api/circles', requireAuth, async (req, res) => {
   try {
@@ -377,12 +566,15 @@ app.post('/api/circles', requireAuth, async (req, res) => {
     await db.runTransaction(async (tx) => {
       tx.set(circleRef, {
         name,
-        inviteCode,
-        inviteEnabled: true,
         ownerId: req.user.uid,
         adminIds: [req.user.uid],
         memberIds: [req.user.uid],
         createdAt: nowTs,
+        updatedAt: nowTs,
+      });
+      tx.set(circleRef.collection('adminSecrets').doc('invite'), {
+        inviteCode,
+        inviteEnabled: true,
         updatedAt: nowTs,
       });
       tx.set(db.collection('circleInvites').doc(inviteCode), {
@@ -422,6 +614,44 @@ app.post('/api/circles', requireAuth, async (req, res) => {
   }
 });
 
+// GET /api/circles/:circleId/invite — admin-only invite secret fetch & lazy migration
+app.get('/api/circles/:circleId/invite', requireAuth, async (req, res) => {
+  try {
+    const circleId = cleanStr(req.params.circleId, 128);
+    if (!isValidDocId(circleId)) return res.status(400).json({ error: '圈子 ID 无效' });
+    const circleRef = db.collection('circles').doc(circleId);
+    const nowTs = Timestamp.now();
+    const result = await db.runTransaction(async (tx) => {
+      const snap = await tx.get(circleRef);
+      if (!snap.exists) return { status: 404, error: '圈子不存在' };
+      const circle = snap.data();
+      if (
+        !Array.isArray(circle.memberIds) ||
+        !circle.memberIds.includes(req.user.uid) ||
+        !Array.isArray(circle.adminIds) ||
+        !circle.adminIds.includes(req.user.uid)
+      ) {
+        return { status: 403, error: '仅圈主或协管员可查看邀请口令' };
+      }
+      const secret = await migrateCircleInviteIfNeeded(tx, circleRef, circle, nowTs);
+      if (!secret) return { status: 404, error: '未找到邀请口令，请圈主点击重置生成' };
+      return {
+        status: 200,
+        inviteCode: secret.inviteCode,
+        inviteEnabled: secret.inviteEnabled !== false,
+      };
+    });
+    if (result.error) return res.status(result.status).json({ error: result.error });
+    return res.json({
+      inviteCode: result.inviteCode,
+      inviteEnabled: result.inviteEnabled,
+    });
+  } catch (err) {
+    console.error('Get invite secret error:', err);
+    return res.status(500).json({ error: '获取邀请口令失败，请稍后重试' });
+  }
+});
+
 // POST /api/circles/join — join a circle via invite code
 app.post('/api/circles/join', requireAuth, async (req, res) => {
   try {
@@ -452,11 +682,18 @@ app.post('/api/circles/join', requireAuth, async (req, res) => {
         return { status: 404, error: '对应圈子不存在' };
       }
       const circle = circleSnap.data();
-      if (!circle.inviteEnabled || circle.inviteCode !== rawCode) {
-        return { status: 403, error: '该邀请口令已失效或停用' };
-      }
       const memberRef = circleRef.collection('members').doc(req.user.uid);
       const memberSnap = await tx.get(memberRef);
+
+      if (memberSnap.exists && memberSnap.data().isRemoved === true) {
+        return { status: 403, error: '你已被移出该圈子，如需重新加入请联系圈主恢复准入' };
+      }
+
+      const secret = await migrateCircleInviteIfNeeded(tx, circleRef, circle, nowTs);
+      if (!secret || secret.inviteEnabled === false || secret.inviteCode !== rawCode) {
+        return { status: 403, error: '该邀请口令已失效或停用' };
+      }
+
       const alreadyMember = Array.isArray(circle.memberIds) && circle.memberIds.includes(req.user.uid);
 
       if (!alreadyMember) {
@@ -468,7 +705,6 @@ app.post('/api/circles/join', requireAuth, async (req, res) => {
 
       if (memberSnap.exists) {
         tx.update(memberRef, {
-          isRemoved: false,
           lastSeenAt: nowTs,
         });
       } else {
@@ -514,11 +750,12 @@ app.patch('/api/circles/:circleId/admin', requireAuth, async (req, res) => {
   try {
     const circleId = cleanStr(req.params.circleId, 128);
     const action = cleanStr(req.body?.action, 40);
-    if (!circleId || !action) {
+    if (!isValidDocId(circleId) || !action) {
       return res.status(400).json({ error: '请求参数不完整' });
     }
 
     const circleRef = db.collection('circles').doc(circleId);
+    const secretRef = circleRef.collection('adminSecrets').doc('invite');
     const nowTs = Timestamp.now();
 
     if (action === 'reset_invite') {
@@ -527,19 +764,26 @@ app.patch('/api/circles/:circleId/admin', requireAuth, async (req, res) => {
         const snap = await tx.get(circleRef);
         if (!snap.exists) return { status: 404, error: '圈子不存在' };
         const circle = snap.data();
-        if (circle.ownerId !== req.user.uid) {
+        if (circle.ownerId !== req.user.uid || !Array.isArray(circle.memberIds) || !circle.memberIds.includes(req.user.uid)) {
           return { status: 403, error: '仅圈主可以重置邀请口令' };
         }
-        const oldCode = circle.inviteCode;
+        const existingSecret = await migrateCircleInviteIfNeeded(tx, circleRef, circle, nowTs);
+        const oldCode = existingSecret?.inviteCode;
+        const enabled = existingSecret ? existingSecret.inviteEnabled !== false : true;
         if (oldCode) {
           tx.delete(db.collection('circleInvites').doc(oldCode));
         }
         tx.set(db.collection('circleInvites').doc(newCode), {
           circleId,
-          enabled: circle.inviteEnabled !== false,
+          enabled,
           createdAt: nowTs,
         });
-        tx.update(circleRef, { inviteCode: newCode, updatedAt: nowTs });
+        tx.set(secretRef, {
+          inviteCode: newCode,
+          inviteEnabled: enabled,
+          updatedAt: nowTs,
+        });
+        tx.update(circleRef, { updatedAt: nowTs });
         tx.set(circleRef.collection('activityLogs').doc(), {
           circleId,
           eventId: '',
@@ -554,12 +798,15 @@ app.patch('/api/circles/:circleId/admin', requireAuth, async (req, res) => {
       return res.json({ inviteCode: result.inviteCode });
     }
 
+    const rotatedInviteCode = action === 'remove_member' ? await allocateUniqueInviteCode() : '';
+
     const result = await db.runTransaction(async (tx) => {
       const snap = await tx.get(circleRef);
       if (!snap.exists) return { status: 404, error: '圈子不存在' };
       const circle = snap.data();
-      const isOwner = circle.ownerId === req.user.uid;
-      const isAdmin = Array.isArray(circle.adminIds) && circle.adminIds.includes(req.user.uid);
+      const isMember = Array.isArray(circle.memberIds) && circle.memberIds.includes(req.user.uid);
+      const isOwner = isMember && circle.ownerId === req.user.uid;
+      const isAdmin = isMember && Array.isArray(circle.adminIds) && circle.adminIds.includes(req.user.uid);
       if (!isAdmin) return { status: 403, error: '需要管理员权限' };
 
       if (action === 'rename_circle') {
@@ -580,14 +827,21 @@ app.patch('/api/circles/:circleId/admin', requireAuth, async (req, res) => {
       if (action === 'toggle_invite') {
         if (!isOwner) return { status: 403, error: '仅圈主可以停用或启用邀请口令' };
         const enabled = Boolean(req.body?.enabled);
-        tx.update(circleRef, { inviteEnabled: enabled, updatedAt: nowTs });
-        if (circle.inviteCode) {
-          tx.set(
-            db.collection('circleInvites').doc(circle.inviteCode),
-            { circleId, enabled, createdAt: nowTs },
-            { merge: true }
-          );
+        const existingSecret = await migrateCircleInviteIfNeeded(tx, circleRef, circle, nowTs);
+        if (!existingSecret?.inviteCode) {
+          return { status: 404, error: '未找到邀请口令，请先重置生成' };
         }
+        tx.set(secretRef, {
+          inviteCode: existingSecret.inviteCode,
+          inviteEnabled: enabled,
+          updatedAt: nowTs,
+        });
+        tx.set(
+          db.collection('circleInvites').doc(existingSecret.inviteCode),
+          { circleId, enabled, createdAt: nowTs },
+          { merge: true }
+        );
+        tx.update(circleRef, { updatedAt: nowTs });
         tx.set(circleRef.collection('activityLogs').doc(), {
           circleId,
           eventId: '',
@@ -603,8 +857,11 @@ app.patch('/api/circles/:circleId/admin', requireAuth, async (req, res) => {
         if (!isOwner) return { status: 403, error: '仅圈主可以任免协管员' };
         const targetUid = cleanStr(req.body?.targetUid, 128);
         const role = req.body?.role === 'co_admin' ? 'co_admin' : 'member';
-        if (!targetUid || targetUid === circle.ownerId) {
+        if (!isValidDocId(targetUid) || targetUid === circle.ownerId) {
           return { status: 400, error: '不能更改圈主角色' };
+        }
+        if (!Array.isArray(circle.memberIds) || !circle.memberIds.includes(targetUid)) {
+          return { status: 404, error: '成员不存在' };
         }
         const memberRef = circleRef.collection('members').doc(targetUid);
         const memberSnap = await tx.get(memberRef);
@@ -630,7 +887,7 @@ app.patch('/api/circles/:circleId/admin', requireAuth, async (req, res) => {
 
       if (action === 'remove_member') {
         const targetUid = cleanStr(req.body?.targetUid, 128);
-        if (!targetUid || targetUid === circle.ownerId) {
+        if (!isValidDocId(targetUid) || targetUid === circle.ownerId) {
           return { status: 400, error: '不能移除圈主' };
         }
         const memberRef = circleRef.collection('members').doc(targetUid);
@@ -640,6 +897,21 @@ app.patch('/api/circles/:circleId/admin', requireAuth, async (req, res) => {
         if (!isOwner && targetData.role === 'co_admin') {
           return { status: 403, error: '协管员不能移除其他协管员' };
         }
+        const existingSecret = await migrateCircleInviteIfNeeded(tx, circleRef, circle, nowTs);
+        if (existingSecret?.inviteCode) {
+          tx.delete(db.collection('circleInvites').doc(existingSecret.inviteCode));
+        }
+        const enabled = existingSecret ? existingSecret.inviteEnabled !== false : true;
+        tx.set(db.collection('circleInvites').doc(rotatedInviteCode), {
+          circleId,
+          enabled,
+          createdAt: nowTs,
+        });
+        tx.set(secretRef, {
+          inviteCode: rotatedInviteCode,
+          inviteEnabled: enabled,
+          updatedAt: nowTs,
+        });
         tx.update(memberRef, { isRemoved: true, role: 'member' });
         tx.update(circleRef, {
           memberIds: FieldValue.arrayRemove(targetUid),
@@ -651,7 +923,31 @@ app.patch('/api/circles/:circleId/admin', requireAuth, async (req, res) => {
           eventId: '',
           actorMemberId: req.user.uid,
           actionType: 'member_removed',
-          summary: `移除了成员「${targetData.nickname || '成员'}」`,
+          summary: `移除了成员「${targetData.nickname || '成员'}」并自动轮换了邀请口令`,
+          createdAt: nowTs,
+        });
+        return { status: 200, ok: true, inviteCode: rotatedInviteCode };
+      }
+
+      if (action === 'unban_member') {
+        if (!isOwner) return { status: 403, error: '仅圈主可以解除已移出成员的重入限制' };
+        const targetUid = cleanStr(req.body?.targetUid, 128);
+        if (!isValidDocId(targetUid) || targetUid === circle.ownerId) {
+          return { status: 400, error: '目标成员无效' };
+        }
+        const memberRef = circleRef.collection('members').doc(targetUid);
+        const memberSnap = await tx.get(memberRef);
+        if (!memberSnap.exists || memberSnap.data().isRemoved !== true) {
+          return { status: 404, error: '该成员不在已移出列表中' };
+        }
+        const targetName = memberSnap.data().nickname || '成员';
+        tx.delete(memberRef);
+        tx.set(circleRef.collection('activityLogs').doc(), {
+          circleId,
+          eventId: '',
+          actorMemberId: req.user.uid,
+          actionType: 'member_unbanned',
+          summary: `解除了「${targetName}」的重入限制`,
           createdAt: nowTs,
         });
         return { status: 200, ok: true };
@@ -677,6 +973,9 @@ app.post('/api/circles/:circleId/carpools/:carpoolId/seat', requireAuth, async (
     const requestedSeats = Number(req.body?.seats ?? 1);
     const note = cleanStr(req.body?.note, 100);
 
+    if (!isValidDocId(circleId) || !isValidDocId(carpoolId)) {
+      return res.status(400).json({ error: '圈子或拼车 ID 无效' });
+    }
     if (!['join', 'leave', 'claim', 'unclaim'].includes(action)) {
       return res.status(400).json({ error: '不支持的拼车操作' });
     }
@@ -702,6 +1001,20 @@ app.post('/api/circles/:circleId/carpools/:carpoolId/seat', requireAuth, async (
         return { status: 404, error: '拼车条目不存在或已删除' };
       }
       const carpool = carpoolSnap.data();
+      const adminIds = Array.isArray(circleSnap.data().adminIds) ? circleSnap.data().adminIds : [];
+      const isAdmin = adminIds.includes(req.user.uid);
+      if (carpool.eventId) {
+        const evSnap = await tx.get(circleRef.collection('events').doc(carpool.eventId));
+        if (!evSnap.exists) {
+          return { status: 404, error: '所属活动不存在或已删除' };
+        }
+        if (!isAdmin && evSnap.data().status === 'archived') {
+          return { status: 403, error: '活动已归档，恢复后可操作拼车' };
+        }
+        if (!isAdmin && evSnap.data().carpoolEnabled === false) {
+          return { status: 403, error: '该活动未开启顺路拼车' };
+        }
+      }
       const actorName = memberSnap.exists ? (memberSnap.data().nickname || '朋友') : req.user.name;
       const passengers = Array.isArray(carpool.passengers) ? [...carpool.passengers] : [];
 
@@ -758,10 +1071,93 @@ app.post('/api/circles/:circleId/carpools/:carpoolId/seat', requireAuth, async (
   }
 });
 
-const OCCURRENCE_KEY_RE = /^(once|[0-9]{4}-[0-9]{2}-[0-9]{2})$/;
+const OCCURRENCE_KEY_RE = /^(once|[0-9]{4}-((0[13578]|1[02])-(0[1-9]|[12][0-9]|3[01])|(0[469]|11)-(0[1-9]|[12][0-9]|30)|02-(0[1-9]|1[0-9]|2[0-8]))|([0-9]{2}(0[48]|[2468][048]|[13579][26])|(0[48]|[2468][048]|[13579][26])00)-02-29)$/;
 const EXPENSE_CATEGORIES = new Set(['stay', 'ticket', 'food', 'transport', 'other']);
 const SPLIT_MODES = new Set(['all_weighted', 'all_equal', 'custom']);
 const SETTLEMENT_STATUSES = new Set(['pending', 'sent', 'confirmed']);
+
+function computeAaTransfers(expenses) {
+  const paidMap = new Map();
+  const owedMap = new Map();
+
+  for (const exp of expenses) {
+    const amount = Math.round(Number(exp.amountCents) || 0);
+    if (amount <= 0) continue;
+
+    paidMap.set(exp.payerMemberId, (paidMap.get(exp.payerMemberId) ?? 0) + amount);
+
+    const entries = Object.entries(exp.splitWeights || {})
+      .filter(([, w]) => Number(w) > 0)
+      .sort(([a], [b]) => a.localeCompare(b));
+
+    if (entries.length === 0) {
+      owedMap.set(exp.payerMemberId, (owedMap.get(exp.payerMemberId) ?? 0) + amount);
+      continue;
+    }
+
+    const totalWeight = entries.reduce((sum, [, w]) => sum + Math.round(Number(w)), 0);
+    if (totalWeight <= 0) {
+      owedMap.set(exp.payerMemberId, (owedMap.get(exp.payerMemberId) ?? 0) + amount);
+      continue;
+    }
+
+    let allocated = 0;
+    const shares = entries.map(([uid, w]) => {
+      const weight = Math.round(Number(w));
+      const base = Math.floor((amount * weight) / totalWeight);
+      allocated += base;
+      return { uid, share: base };
+    });
+
+    let remainder = amount - allocated;
+    for (let i = 0; i < shares.length && remainder > 0; i += 1) {
+      shares[i].share += 1;
+      remainder -= 1;
+    }
+
+    for (const s of shares) {
+      owedMap.set(s.uid, (owedMap.get(s.uid) ?? 0) + s.share);
+    }
+  }
+
+  const allUids = Array.from(new Set([...paidMap.keys(), ...owedMap.keys()])).sort((a, b) =>
+    a.localeCompare(b)
+  );
+  const balances = allUids.map((uid) => {
+    const paidCents = paidMap.get(uid) ?? 0;
+    const owedCents = owedMap.get(uid) ?? 0;
+    return { memberId: uid, paidCents, owedCents, netCents: paidCents - owedCents };
+  });
+
+  const debtors = balances
+    .filter((b) => b.netCents < 0)
+    .map((b) => ({ uid: b.memberId, amount: -b.netCents }))
+    .sort((a, b) => b.amount - a.amount || a.uid.localeCompare(b.uid));
+
+  const creditors = balances
+    .filter((b) => b.netCents > 0)
+    .map((b) => ({ uid: b.memberId, amount: b.netCents }))
+    .sort((a, b) => b.amount - a.amount || a.uid.localeCompare(b.uid));
+
+  const transfers = [];
+  let di = 0;
+  let ci = 0;
+  while (di < debtors.length && ci < creditors.length) {
+    const pay = Math.min(debtors[di].amount, creditors[ci].amount);
+    if (pay > 0) {
+      transfers.push({
+        fromMemberId: debtors[di].uid,
+        toMemberId: creditors[ci].uid,
+        amountCents: pay,
+      });
+    }
+    debtors[di].amount -= pay;
+    creditors[ci].amount -= pay;
+    if (debtors[di].amount === 0) di += 1;
+    if (creditors[ci].amount === 0) ci += 1;
+  }
+  return transfers;
+}
 
 // POST /api/circles/:circleId/expenses — Server-validated AA expense creation
 app.post('/api/circles/:circleId/expenses', requireAuth, async (req, res) => {
@@ -772,20 +1168,24 @@ app.post('/api/circles/:circleId/expenses', requireAuth, async (req, res) => {
     const payerMemberId = cleanStr(req.body?.payerMemberId, 128);
     const category = cleanStr(req.body?.category, 20);
     const title = cleanStr(req.body?.title, 120);
-    const amountCents = Number(req.body?.amountCents);
+    const rawAmountCents = req.body?.amountCents;
     const splitMode = cleanStr(req.body?.splitMode, 20);
     const note = cleanStr(req.body?.note, 200);
     const rawWeights = req.body?.splitWeights;
 
-    if (!circleId || !eventId || !OCCURRENCE_KEY_RE.test(occurrenceKey)) {
+    if (!isValidDocId(circleId) || !isValidDocId(eventId) || !OCCURRENCE_KEY_RE.test(occurrenceKey)) {
       return res.status(400).json({ error: '活动或期次参数无效' });
+    }
+    if (!isValidDocId(payerMemberId)) {
+      return res.status(400).json({ error: '垫付人 ID 无效' });
     }
     if (!title) return res.status(400).json({ error: '请填写消费项目名称' });
     if (!EXPENSE_CATEGORIES.has(category)) return res.status(400).json({ error: '消费分类无效' });
     if (!SPLIT_MODES.has(splitMode)) return res.status(400).json({ error: '分摊方式无效' });
-    if (!Number.isInteger(amountCents) || amountCents < 1 || amountCents > 100000000) {
+    if (typeof rawAmountCents !== 'number' || !Number.isInteger(rawAmountCents) || rawAmountCents < 1 || rawAmountCents > 100000000) {
       return res.status(400).json({ error: '金额需为 0.01 ~ 1,000,000.00 元之间' });
     }
+    const amountCents = rawAmountCents;
     if (!rawWeights || typeof rawWeights !== 'object' || Array.isArray(rawWeights)) {
       return res.status(400).json({ error: '分摊权重格式无效' });
     }
@@ -793,75 +1193,89 @@ app.post('/api/circles/:circleId/expenses', requireAuth, async (req, res) => {
     if (weightEntries.length < 1 || weightEntries.length > 100) {
       return res.status(400).json({ error: '分摊成员数量需在 1 ~ 100 人之间' });
     }
+    for (const [uid] of weightEntries) {
+      if (!isValidDocId(uid)) {
+        return res.status(400).json({ error: '分摊成员 ID 无效' });
+      }
+    }
 
     const circleRef = db.collection('circles').doc(circleId);
     const eventRef = circleRef.collection('events').doc(eventId);
     const memberRef = circleRef.collection('members').doc(req.user.uid);
-    const [circleSnap, eventSnap, memberSnap] = await Promise.all([
-      circleRef.get(),
-      eventRef.get(),
-      memberRef.get(),
-    ]);
-
-    if (!circleSnap.exists) return res.status(404).json({ error: '圈子不存在' });
-    const circle = circleSnap.data();
-    const memberIds = Array.isArray(circle.memberIds) ? circle.memberIds : [];
-    const adminIds = Array.isArray(circle.adminIds) ? circle.adminIds : [];
-    if (!memberIds.includes(req.user.uid)) return res.status(403).json({ error: '你不是该圈子成员' });
-    if (!memberIds.includes(payerMemberId)) return res.status(400).json({ error: '垫付人必须是当前圈子成员' });
-    if (!eventSnap.exists) return res.status(404).json({ error: '活动不存在' });
-
-    const ev = eventSnap.data();
-    const isAdmin = adminIds.includes(req.user.uid);
-    if (!isAdmin && (ev.aaEnabled !== true || ev.aaLocked === true)) {
-      return res.status(403).json({ error: ev.aaLocked ? 'AA 账单已锁定，请联系管理员解锁' : '请先开启 AA 账单记账' });
-    }
-
-    const memberSet = new Set(memberIds);
-    const splitWeights = {};
-    for (const [uid, w] of weightEntries) {
-      if (!memberSet.has(uid)) {
-        return res.status(400).json({ error: '分摊成员包含非圈内成员' });
-      }
-      const n = Number(w);
-      if (!Number.isInteger(n) || n < 1 || n > 100) {
-        return res.status(400).json({ error: '分摊权重需为 1 ~ 100 的整数' });
-      }
-      splitWeights[uid] = n;
-    }
-
-    const nowTs = Timestamp.now();
     const expRef = circleRef.collection('expenses').doc();
-    const actorName = memberSnap.exists ? (memberSnap.data().nickname || '朋友') : req.user.name;
-    const yuanStr = `¥${(amountCents / 100).toFixed(2)}`;
+    const nowTs = Timestamp.now();
 
-    const batch = db.batch();
-    batch.set(expRef, {
-      circleId,
-      eventId,
-      occurrenceKey,
-      createdBy: req.user.uid,
-      payerMemberId,
-      category,
-      title,
-      amountCents,
-      splitMode,
-      splitWeights,
-      note,
-      createdAt: nowTs,
-      updatedAt: nowTs,
-    });
-    batch.set(circleRef.collection('activityLogs').doc(), {
-      circleId,
-      eventId,
-      actorMemberId: req.user.uid,
-      actionType: 'expense_added',
-      summary: `${actorName} 记了一笔账：${title}（${yuanStr}）`.slice(0, 300),
-      createdAt: nowTs,
-    });
-    await batch.commit();
+    const result = await db.runTransaction(async (tx) => {
+      const [circleSnap, eventSnap, memberSnap] = await Promise.all([
+        tx.get(circleRef),
+        tx.get(eventRef),
+        tx.get(memberRef),
+      ]);
 
-    return res.status(201).json({ id: expRef.id });
+      if (!circleSnap.exists) return { status: 404, error: '圈子不存在' };
+      const circle = circleSnap.data();
+      const memberIds = Array.isArray(circle.memberIds) ? circle.memberIds : [];
+      const adminIds = Array.isArray(circle.adminIds) ? circle.adminIds : [];
+      if (!memberIds.includes(req.user.uid)) return { status: 403, error: '你不是该圈子成员' };
+      if (!memberIds.includes(payerMemberId)) return { status: 400, error: '垫付人必须是当前圈子成员' };
+      if (!eventSnap.exists) return { status: 404, error: '活动不存在' };
+
+      const ev = eventSnap.data();
+      const matchesOccurrence = ev.timeMode === 'recurring' ? occurrenceKey !== 'once' : occurrenceKey === 'once';
+      if (!matchesOccurrence) {
+        return { status: 400, error: '期次参数与活动时间模式不匹配' };
+      }
+      const isAdmin = adminIds.includes(req.user.uid);
+      if (!isAdmin && ev.status !== 'active') {
+        return { status: 403, error: '活动已归档，恢复后可继续记账' };
+      }
+      if (!isAdmin && (ev.aaEnabled !== true || ev.aaLocked === true)) {
+        return { status: 403, error: ev.aaLocked ? 'AA 账单已锁定，请联系管理员解锁' : '请先开启 AA 账单记账' };
+      }
+
+      const memberSet = new Set(memberIds);
+      const splitWeights = {};
+      for (const [uid, w] of weightEntries) {
+        if (!memberSet.has(uid)) {
+          return { status: 400, error: '分摊成员包含非圈内成员' };
+        }
+        if (typeof w !== 'number' || !Number.isInteger(w) || w < 1 || w > 100) {
+          return { status: 400, error: '分摊权重需为 1 ~ 100 的整数' };
+        }
+        splitWeights[uid] = w;
+      }
+
+      const actorName = memberSnap.exists ? (memberSnap.data().nickname || '朋友') : req.user.name;
+      const yuanStr = `¥${(amountCents / 100).toFixed(2)}`;
+
+      tx.set(expRef, {
+        circleId,
+        eventId,
+        occurrenceKey,
+        createdBy: req.user.uid,
+        payerMemberId,
+        category,
+        title,
+        amountCents,
+        splitMode,
+        splitWeights,
+        note,
+        createdAt: nowTs,
+        updatedAt: nowTs,
+      });
+      tx.set(circleRef.collection('activityLogs').doc(), {
+        circleId,
+        eventId,
+        actorMemberId: req.user.uid,
+        actionType: 'expense_added',
+        summary: `${actorName} 记了一笔账：${title}（${yuanStr}）`.slice(0, 300),
+        createdAt: nowTs,
+      });
+      return { status: 201, id: expRef.id };
+    });
+
+    if (result.error) return res.status(result.status).json({ error: result.error });
+    return res.status(201).json({ id: result.id });
   } catch (err) {
     console.error('Create expense error:', err);
     return res.status(500).json({ error: '添加账单失败，请稍后重试' });
@@ -873,30 +1287,60 @@ app.delete('/api/circles/:circleId/expenses/:expenseId', requireAuth, async (req
   try {
     const circleId = cleanStr(req.params.circleId, 128);
     const expenseId = cleanStr(req.params.expenseId, 128);
+    if (!isValidDocId(circleId) || !isValidDocId(expenseId)) {
+      return res.status(400).json({ error: '圈子或账单 ID 无效' });
+    }
     const circleRef = db.collection('circles').doc(circleId);
     const expRef = circleRef.collection('expenses').doc(expenseId);
+    const memberRef = circleRef.collection('members').doc(req.user.uid);
+    const nowTs = Timestamp.now();
 
-    const [circleSnap, expSnap] = await Promise.all([circleRef.get(), expRef.get()]);
-    if (!circleSnap.exists) return res.status(404).json({ error: '圈子不存在' });
-    const circle = circleSnap.data();
-    const memberIds = Array.isArray(circle.memberIds) ? circle.memberIds : [];
-    const adminIds = Array.isArray(circle.adminIds) ? circle.adminIds : [];
-    if (!memberIds.includes(req.user.uid)) return res.status(403).json({ error: '你不是该圈子成员' });
-    if (!expSnap.exists) return res.status(404).json({ error: '账单记录不存在' });
+    const result = await db.runTransaction(async (tx) => {
+      const [circleSnap, expSnap, memberSnap] = await Promise.all([
+        tx.get(circleRef),
+        tx.get(expRef),
+        tx.get(memberRef),
+      ]);
+      if (!circleSnap.exists) return { status: 404, error: '圈子不存在' };
+      const circle = circleSnap.data();
+      const memberIds = Array.isArray(circle.memberIds) ? circle.memberIds : [];
+      const adminIds = Array.isArray(circle.adminIds) ? circle.adminIds : [];
+      if (!memberIds.includes(req.user.uid)) return { status: 403, error: '你不是该圈子成员' };
+      if (!expSnap.exists) return { status: 404, error: '账单记录不存在' };
 
-    const exp = expSnap.data();
-    const isAdmin = adminIds.includes(req.user.uid);
-    if (!isAdmin) {
-      if (exp.createdBy !== req.user.uid && exp.payerMemberId !== req.user.uid) {
-        return res.status(403).json({ error: '仅记录人、垫付人或管理员可删除' });
+      const exp = expSnap.data();
+      const isAdmin = adminIds.includes(req.user.uid);
+      if (!isAdmin) {
+        if (exp.createdBy !== req.user.uid && exp.payerMemberId !== req.user.uid) {
+          return { status: 403, error: '仅记录人、垫付人或管理员可删除' };
+        }
+        const evSnap = await tx.get(circleRef.collection('events').doc(exp.eventId));
+        if (!evSnap.exists || evSnap.data().status !== 'active') {
+          return { status: 403, error: '活动已归档，无法删除账单' };
+        }
+        if (evSnap.data().aaEnabled !== true) {
+          return { status: 403, error: 'AA 账单已隐藏，请重新开启后再删除账单' };
+        }
+        if (evSnap.data().aaLocked === true) {
+          return { status: 403, error: 'AA 账单已锁定，无法删除' };
+        }
       }
-      const evSnap = await circleRef.collection('events').doc(exp.eventId).get();
-      if (!evSnap.exists || evSnap.data().aaLocked === true) {
-        return res.status(403).json({ error: 'AA 账单已锁定，无法删除' });
-      }
-    }
 
-    await expRef.delete();
+      const actorName = memberSnap.exists ? (memberSnap.data().nickname || '朋友') : req.user.name;
+      const yuanStr = `¥${((Number(exp.amountCents) || 0) / 100).toFixed(2)}`;
+      tx.delete(expRef);
+      tx.set(circleRef.collection('activityLogs').doc(), {
+        circleId,
+        eventId: exp.eventId || '',
+        actorMemberId: req.user.uid,
+        actionType: 'expense_deleted',
+        summary: `${actorName} 删除了一笔账：${exp.title || '支出'}（${yuanStr}）`.slice(0, 300),
+        createdAt: nowTs,
+      });
+      return { status: 200, ok: true };
+    });
+
+    if (result.error) return res.status(result.status).json({ error: result.error });
     return res.json({ ok: true });
   } catch (err) {
     console.error('Delete expense error:', err);
@@ -912,33 +1356,36 @@ app.post('/api/circles/:circleId/settlements', requireAuth, async (req, res) => 
     const occurrenceKey = cleanStr(req.body?.occurrenceKey, 20);
     const fromMemberId = cleanStr(req.body?.fromMemberId, 128);
     const toMemberId = cleanStr(req.body?.toMemberId, 128);
-    const amountCents = Number(req.body?.amountCents);
+    const rawAmountCents = req.body?.amountCents;
     const nextStatus = cleanStr(req.body?.nextStatus, 20);
 
-    if (!circleId || !eventId || !OCCURRENCE_KEY_RE.test(occurrenceKey)) {
+    if (!isValidDocId(circleId) || !isValidDocId(eventId) || !OCCURRENCE_KEY_RE.test(occurrenceKey)) {
       return res.status(400).json({ error: '活动或期次参数无效' });
     }
-    if (!fromMemberId || !toMemberId || fromMemberId === toMemberId) {
+    if (!isValidDocId(fromMemberId) || !isValidDocId(toMemberId) || fromMemberId === toMemberId) {
       return res.status(400).json({ error: '付款人与收款人无效' });
     }
     if (!SETTLEMENT_STATUSES.has(nextStatus)) {
       return res.status(400).json({ error: '无效的结算状态' });
     }
-    if (!Number.isInteger(amountCents) || amountCents < 1 || amountCents > 100000000) {
+    if (typeof rawAmountCents !== 'number' || !Number.isInteger(rawAmountCents) || rawAmountCents < 1 || rawAmountCents > 100000000) {
       return res.status(400).json({ error: '结算金额无效' });
     }
+    const amountCents = rawAmountCents;
 
     const circleRef = db.collection('circles').doc(circleId);
     const eventRef = circleRef.collection('events').doc(eventId);
+    const memberRef = circleRef.collection('members').doc(req.user.uid);
     const docId = `${eventId}_${occurrenceKey}_${fromMemberId}_${toMemberId}`;
     const settleRef = circleRef.collection('settlements').doc(docId);
     const nowTs = Timestamp.now();
 
     const result = await db.runTransaction(async (tx) => {
-      const [circleSnap, eventSnap, settleSnap] = await Promise.all([
+      const [circleSnap, eventSnap, settleSnap, memberSnap] = await Promise.all([
         tx.get(circleRef),
         tx.get(eventRef),
         tx.get(settleRef),
+        tx.get(memberRef),
       ]);
       if (!circleSnap.exists) return { status: 404, error: '圈子不存在' };
       const circle = circleSnap.data();
@@ -950,29 +1397,62 @@ app.post('/api/circles/:circleId/settlements', requireAuth, async (req, res) => 
       }
       if (!eventSnap.exists) return { status: 404, error: '活动不存在' };
 
+      const ev = eventSnap.data();
+      const matchesOccurrence = ev.timeMode === 'recurring' ? occurrenceKey !== 'once' : occurrenceKey === 'once';
+      if (!matchesOccurrence) {
+        return { status: 400, error: '期次参数与活动时间模式不匹配' };
+      }
+
       const isAdmin = adminIds.includes(req.user.uid);
       if (!isAdmin) {
-        if (!settleSnap.exists) {
-          if (fromMemberId !== req.user.uid || nextStatus !== 'sent') {
-            return { status: 403, error: '需由付款人先标记已转出' };
-          }
-        } else {
-          const existing = settleSnap.data();
-          const canSend =
-            fromMemberId === req.user.uid &&
-            existing.status === 'pending' &&
-            nextStatus === 'sent' &&
-            amountCents === existing.amountCents;
-          const canConfirm =
-            toMemberId === req.user.uid &&
-            existing.status === 'sent' &&
-            nextStatus === 'confirmed' &&
-            amountCents === existing.amountCents;
-          if (!canSend && !canConfirm) {
-            return { status: 403, error: '无权执行该结算状态变更或金额不匹配' };
-          }
+        if (ev.status !== 'active') {
+          return { status: 403, error: '活动已归档，恢复后可操作结算' };
+        }
+        if ((nextStatus === 'sent' || nextStatus === 'confirmed') && ev.aaEnabled !== true) {
+          return { status: 403, error: '请先重新开启 AA 账单记账' };
         }
       }
+      const existing = settleSnap.exists ? settleSnap.data() : null;
+      if (!existing || existing.status === 'pending') {
+        if ((!isAdmin && fromMemberId !== req.user.uid) || nextStatus !== 'sent') {
+          return { status: 403, error: '需由付款人先标记已转出' };
+        }
+        const expSnap = await tx.get(
+          circleRef.collection('expenses').where('eventId', '==', eventId)
+        );
+        const scopedExpenses = expSnap.docs
+          .map((d) => d.data())
+          .filter((e) => e.occurrenceKey === occurrenceKey);
+        const transfers = computeAaTransfers(scopedExpenses);
+        const matched = transfers.find(
+          (t) =>
+            t.fromMemberId === fromMemberId &&
+            t.toMemberId === toMemberId &&
+            t.amountCents === amountCents
+        );
+        if (!matched) {
+          return { status: 400, error: '结算金额与当前 AA 分摊计算结果不匹配，请刷新后重试' };
+        }
+      } else {
+        const isPayeeOrAdmin = isAdmin || toMemberId === req.user.uid;
+        const canConfirm =
+          isPayeeOrAdmin &&
+          existing.status === 'sent' &&
+          nextStatus === 'confirmed' &&
+          amountCents === existing.amountCents;
+        const canReject =
+          isPayeeOrAdmin &&
+          (existing.status === 'sent' || (isAdmin && existing.status === 'confirmed')) &&
+          nextStatus === 'pending' &&
+          amountCents === existing.amountCents;
+        if (!canConfirm && !canReject) {
+          return { status: 403, error: '无权执行该结算状态变更或金额不匹配' };
+        }
+      }
+
+      const actorName = memberSnap.exists ? (memberSnap.data().nickname || '朋友') : req.user.name;
+      const yuanStr = `¥${(amountCents / 100).toFixed(2)}`;
+      const statusLabel = nextStatus === 'confirmed' ? '确认收款' : nextStatus === 'sent' ? '标记已转出' : '退回重核';
 
       tx.set(settleRef, {
         circleId,
@@ -983,6 +1463,14 @@ app.post('/api/circles/:circleId/settlements', requireAuth, async (req, res) => 
         amountCents,
         status: nextStatus,
         updatedAt: nowTs,
+      });
+      tx.set(circleRef.collection('activityLogs').doc(), {
+        circleId,
+        eventId,
+        actorMemberId: req.user.uid,
+        actionType: 'settlement_updated',
+        summary: `${actorName} 将结算（${yuanStr}）更新为「${statusLabel}」`.slice(0, 300),
+        createdAt: nowTs,
       });
       return { status: 200, ok: true, settlementStatus: nextStatus };
     });
@@ -1016,6 +1504,15 @@ app.get('*', (req, res) => {
 
 const port = Number(process.env.PORT) || 8080;
 const host = process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1';
-app.listen(port, host, () => {
-  console.log(`GatherBoard server listening on http://localhost:${port}`);
+
+async function startServer() {
+  await migrateLegacyCircleInvites();
+  app.listen(port, host, () => {
+    console.log(`GatherBoard server listening on http://localhost:${port}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Fatal startup error (legacy invite migration failed):', err);
+  process.exit(1);
 });

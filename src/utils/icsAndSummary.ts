@@ -371,6 +371,77 @@ function formatRsvpLine(r: RsvpDoc, membersById: Record<string, MemberDoc>): str
   return `${base}${plus}${tagText}`;
 }
 
+export interface ResolvedEventModules {
+  carpoolEnabled: boolean;
+  checklistEnabled: boolean;
+  aaEnabled: boolean;
+}
+
+export function resolveEventModules(
+  event: Pick<EventDoc, 'carpoolEnabled' | 'checklistEnabled' | 'aaEnabled'>,
+  counts: { carpoolsCount: number; checklistCount: number; expensesCount?: number }
+): ResolvedEventModules {
+  return {
+    carpoolEnabled: event.carpoolEnabled ?? counts.carpoolsCount > 0,
+    checklistEnabled: event.checklistEnabled ?? counts.checklistCount > 0,
+    aaEnabled: Boolean(event.aaEnabled || (counts.expensesCount ?? 0) > 0),
+  };
+}
+
+export function formatCreatorTimestamp(
+  ts?: { toDate?: () => Date } | null,
+  includeYear = false
+): string {
+  const dt = ts?.toDate?.();
+  if (!dt || Number.isNaN(dt.getTime())) return '';
+  const nowYear = new Date().getFullYear();
+  const timePart = `${pad2(dt.getHours())}:${pad2(dt.getMinutes())}`;
+  if (includeYear || dt.getFullYear() !== nowYear) {
+    return `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())} ${timePart}`;
+  }
+  return `${dt.getMonth() + 1}月${dt.getDate()}日 ${timePart}`;
+}
+
+export function getEditAckKey(uid: string, circleId: string, eventId: string): string {
+  return `gatherboard_edit_ack_${uid}_${circleId}_${eventId}`;
+}
+
+export function readAckedEditMillis(uid: string, circleId: string, eventId: string): number {
+  if (!uid || !circleId || !eventId) return 0;
+  try {
+    const raw = window.localStorage.getItem(getEditAckKey(uid, circleId, eventId));
+    const num = Number(raw || '0');
+    return Number.isFinite(num) && num > 0 ? num : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function writeAckedEditMillis(
+  uid: string,
+  circleId: string,
+  eventId: string,
+  millis: number
+): void {
+  if (!uid || !circleId || !eventId || !Number.isFinite(millis) || millis <= 0) return;
+  try {
+    window.localStorage.setItem(getEditAckKey(uid, circleId, eventId), String(Math.floor(millis)));
+  } catch {
+    // Ignore storage quota/privacy mode failures gracefully
+  }
+}
+
+export function hasUnseenEventEdit(
+  event: Pick<EventDoc, 'lastEditedAt' | 'lastEditedBy'>,
+  currentUid: string,
+  myRsvpUpdatedMillis: number,
+  ackedMillis: number
+): boolean {
+  const editMs = event.lastEditedAt?.toMillis?.() || 0;
+  if (!editMs || !event.lastEditedBy || event.lastEditedBy === currentUid) return false;
+  return editMs > Math.max(ackedMillis, myRsvpUpdatedMillis);
+}
+
 export function buildWechatSummary(params: {
   mode: 'full' | 'ping' | 'aa';
   event: EventDoc;
@@ -385,6 +456,11 @@ export function buildWechatSummary(params: {
   const { mode, event, occurrenceKey, membersById, rsvps, carpools, checklist, expenses, shareUrl } = params;
   const timeText = formatEventTimeSummary(event, occurrenceKey);
   const lockText = event.isLocked ? '（已锁定时间）' : '';
+  const modules = resolveEventModules(event, {
+    carpoolsCount: carpools.length,
+    checklistCount: checklist.length,
+    expensesCount: expenses.length,
+  });
 
   const going = rsvps.filter((r) => r.response === 'going');
   const maybe = rsvps.filter((r) => r.response === 'maybe');
@@ -414,8 +490,8 @@ export function buildWechatSummary(params: {
   }
 
   if (mode === 'ping') {
-    const unclaimed = checklist.filter((c) => !c.ownerMemberId);
-    const openOffers = carpools.filter((c) => c.type === 'offer');
+    const unclaimed = modules.checklistEnabled ? checklist.filter((c) => !c.ownerMemberId) : [];
+    const openOffers = modules.carpoolEnabled ? carpools.filter((c) => c.type === 'offer') : [];
     const lines = [
       `📣 大家看过来！【${event.title}】${lockText}`,
       `时间：${timeText}`,
@@ -423,7 +499,7 @@ export function buildWechatSummary(params: {
       `目前 ${goingCount} 人参加 / ${maybe.length} 人待定` +
         (unclaimed.length > 0 ? `，还有 ${unclaimed.length} 项物资待认领` : '') +
         (openOffers.length > 0 ? `，有 ${openOffers.length} 辆顺路车` : ''),
-      `点这里快速报名/占座/认领：${shareUrl}`,
+      `点这里快速报名${modules.carpoolEnabled ? '/占座' : ''}${modules.checklistEnabled ? '/认领' : ''}：${shareUrl}`,
     ].filter(Boolean);
     return lines.join('\n');
   }
@@ -444,8 +520,15 @@ export function buildWechatSummary(params: {
     return `- 求捎带：${driver}（${c.routeInfo}，${helper}）`;
   });
 
+  const actionHints = [
+    '报名',
+    modules.carpoolEnabled ? '占车位' : '',
+    modules.checklistEnabled ? '认领物资' : '',
+  ].filter(Boolean);
+
   const lines = [
     `【${event.title}】进度同步${lockText}`,
+    `发起人：${getMemberName(membersById, event.creatorId)}`,
     `时间：${timeText}`,
     `地点：${event.location || '待定'}`,
     '',
@@ -454,18 +537,27 @@ export function buildWechatSummary(params: {
     lateOrEarly.length > 0 ? `- 错峰：${lateOrEarly.map((r) => formatRsvpLine(r, membersById)).join('、')}` : '',
     maybe.length > 0 ? `- 待定：${maybe.map((r) => formatRsvpLine(r, membersById)).join('、')}` : '',
     going.length === 0 && maybe.length === 0 ? '- 还没有人报名，快来抢沙发' : '',
-    '',
-    '顺路拼车：',
-    ...(carpoolLines.length > 0 ? carpoolLines : ['- 暂无拼车信息，欢迎车主发车位']),
-    '',
-    `物资进度（${unclaimed.length} 项待认领）：`,
-    unclaimed.length > 0 ? `- 待认领：${unclaimed.map((i) => i.title).join('、')}` : '- 物资已全部认领完毕 🎉',
-    claimed.length > 0
-      ? `- 已认领：${claimed.map((i) => `${i.title}(${getMemberName(membersById, i.ownerMemberId)}${i.isDone ? '✓' : ''})`).join('、')}`
-      : '',
-    '',
-    `点此直接报名 / 占车位 / 认领物资：`,
-    shareUrl,
   ];
+
+  if (modules.carpoolEnabled) {
+    lines.push(
+      '',
+      '顺路拼车：',
+      ...(carpoolLines.length > 0 ? carpoolLines : ['- 暂无拼车信息，欢迎车主发车位'])
+    );
+  }
+
+  if (modules.checklistEnabled) {
+    lines.push(
+      '',
+      `物资进度（${unclaimed.length} 项待认领）：`,
+      unclaimed.length > 0 ? `- 待认领：${unclaimed.map((i) => i.title).join('、')}` : '- 物资已全部认领完毕 🎉',
+      claimed.length > 0
+        ? `- 已认领：${claimed.map((i) => `${i.title}(${getMemberName(membersById, i.ownerMemberId)}${i.isDone ? '✓' : ''})`).join('、')}`
+        : ''
+    );
+  }
+
+  lines.push('', `点此直接${actionHints.join(' / ')}：`, shareUrl);
   return lines.filter((l, idx) => l !== '' || lines[idx - 1] !== '').join('\n');
 }
