@@ -906,7 +906,7 @@ export function LandingPreview({
                 友局 <span className="font-medium text-[#9B8E7E] text-sm">GatherBoard</span>
               </div>
               <div className="text-xs text-[#8E8273] hidden sm:block">
-                好朋友的休假重合日历与组局手账
+                好朋友的日程日历与组局手账
               </div>
             </div>
           </div>
@@ -1113,8 +1113,8 @@ export function LandingPreview({
                 {[
                   {
                     icon: CalendarDays,
-                    label: '休假重合日历',
-                    desc: '高亮多人有空日期',
+                    label: '友局日程日历',
+                    desc: '融合空闲热力与活动日程',
                     color: 'text-[#1E7A5B] bg-[#ECF8F3]',
                   },
                   {
@@ -1197,8 +1197,8 @@ export function LandingPreview({
                 {[
                   {
                     icon: CalendarDays,
-                    label: '休假重合日历',
-                    desc: '高亮多人有空日期',
+                    label: '友局日程日历',
+                    desc: '融合空闲热力与活动日程',
                     color: 'text-[#1E7A5B] bg-[#ECF8F3]',
                   },
                   {

@@ -25,6 +25,8 @@ interface EventCardProps {
   expensesCount: number;
   ackedEditMillis: number;
   isUnread: boolean;
+  selectedDateBadge?: string | null;
+  onLocateOnCalendar?: () => void;
   onSelect: () => void;
 }
 
@@ -38,6 +40,8 @@ export function EventCard({
   expensesCount,
   ackedEditMillis,
   isUnread,
+  selectedDateBadge,
+  onLocateOnCalendar,
   onSelect,
 }: EventCardProps) {
   const cat = CATEGORY_META[event.category] || CATEGORY_META.other;
@@ -84,15 +88,28 @@ export function EventCard({
   const unclaimedCount = scopedChecklist.filter((c) => !c.ownerMemberId).length;
 
   return (
-    <button
-      type="button"
+    <div
+      role="button"
+      tabIndex={0}
       onClick={onSelect}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          onSelect();
+        }
+      }}
       className={`w-full text-left scrapbook-card rounded-3xl p-4 sm:p-5 transition hover:-translate-y-0.5 cursor-pointer relative ${
-        event.isPinned ? 'ring-1 ring-[#F5C5A6]' : ''
-      } ${unseenEdit ? 'ring-1 ring-[#F59E0B]/70' : ''} ${event.status === 'archived' ? 'opacity-70' : ''}`}
+        selectedDateBadge
+          ? 'ring-2 ring-[#FF7340]/70 bg-[#FFFCFA]'
+          : unseenEdit
+          ? 'ring-1 ring-[#F59E0B]/70'
+          : event.isPinned
+          ? 'ring-1 ring-[#F5C5A6]'
+          : ''
+      } ${event.status === 'archived' ? 'opacity-70' : ''}`}
     >
       {/* Top Badges */}
-      <div className="flex items-center justify-between gap-2 mb-2.5">
+      <div className="flex items-start justify-between gap-2 mb-2.5 flex-wrap">
         <div className="flex items-center gap-1.5 flex-wrap">
           <span
             className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${cat.bg} ${cat.text} ${cat.border}`}
@@ -121,18 +138,39 @@ export function EventCard({
           )}
         </div>
 
-        {unseenEdit ? (
-          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#FEF3C7] border border-[#F59E0B] text-[#92400E] text-[11px] font-bold shrink-0">
-            ⚡ {myRsvp ? '报名后有变更' : '活动有更新'}
-          </span>
-        ) : (
-          isUnread && (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#FFF0E8] text-[#D94F21] text-[10px] font-bold shrink-0">
-              <span className="w-1.5 h-1.5 rounded-full bg-[#FF6D38] animate-pulse" />
-              新动态
+        <div className="flex items-center gap-1.5 shrink-0 flex-wrap justify-end">
+          {selectedDateBadge ? (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#FFF0E8] text-[#C8532B] border border-[#F6C8AD] text-[10px] font-bold">
+              <span className="w-1.5 h-1.5 rounded-full bg-[#FF7340]" />
+              {selectedDateBadge}
             </span>
-          )
-        )}
+          ) : (
+            onLocateOnCalendar && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onLocateOnCalendar();
+                }}
+                className="px-2 py-0.5 rounded-full bg-[#FAF8F4] border border-[#E5DDD0] text-[10px] font-medium text-[#6B6155] hover:bg-[#EFEAE0] hover:text-[#2D2A26] transition cursor-pointer"
+              >
+                在日历定位
+              </button>
+            )
+          )}
+          {unseenEdit ? (
+            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#FEF3C7] border border-[#F59E0B] text-[#92400E] text-[11px] font-bold shrink-0">
+              ⚡ {myRsvp ? '报名后有变更' : '活动有更新'}
+            </span>
+          ) : (
+            isUnread && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#FFF0E8] text-[#D94F21] text-[10px] font-bold shrink-0">
+                <span className="w-1.5 h-1.5 rounded-full bg-[#FF6D38] animate-pulse" />
+                新动态
+              </span>
+            )
+          )}
+        </div>
       </div>
 
       {/* Title & Time/Location/Creator */}
@@ -209,6 +247,6 @@ export function EventCard({
           </span>
         )}
       </div>
-    </button>
+    </div>
   );
 }

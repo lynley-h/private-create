@@ -65,7 +65,15 @@ import {
   type AuthActionResult,
   type AuthErrorBannerInfo,
 } from './utils/authHelpers';
-import { readAckedEditMillis, writeAckedEditMillis } from './utils/icsAndSummary';
+import {
+  getEventEntriesForDate,
+  getEventPrimaryDateKey,
+  parseDateKey,
+  readAckedEditMillis,
+  toDateKey,
+  writeAckedEditMillis,
+  type CalendarEventEntry,
+} from './utils/icsAndSummary';
 
 const ACTIVE_CIRCLE_STORAGE_KEY = 'gatherboard_active_circle_id';
 
@@ -118,6 +126,14 @@ export default function App() {
   // UI state
   const [mobileTab, setMobileTab] = useState<'board' | 'calendar'>('board');
   const [selectedEventId, setSelectedEventId] = useState<string | null>(deepEventId);
+  const [selectedEventOcc, setSelectedEventOcc] = useState<string | null>(null);
+  const [selectedFocusSlotId, setSelectedFocusSlotId] = useState<string | null>(null);
+  const [selectedDateKey, setSelectedDateKey] = useState<string>(() => toDateKey(new Date()));
+  const [focusMonthRequest, setFocusMonthRequest] = useState<{
+    year: number;
+    month: number;
+    nonce: number;
+  } | null>(null);
   const [showArchived, setShowArchived] = useState(false);
   const [showCreateEvent, setShowCreateEvent] = useState(false);
   const [editingEvent, setEditingEvent] = useState<EventDoc | null>(null);
@@ -325,6 +341,36 @@ export default function App() {
     () => events.find((e) => e.id === selectedEventId) || null,
     [events, selectedEventId]
   );
+
+  const selectedDayEntriesByEventId = useMemo(() => {
+    const map: Record<string, CalendarEventEntry> = {};
+    for (const entry of getEventEntriesForDate(events, selectedDateKey)) {
+      if (!map[entry.event.id]) map[entry.event.id] = entry;
+    }
+    return map;
+  }, [events, selectedDateKey]);
+
+  const openEventDrawer = useCallback(
+    (eventId: string, occurrenceKey?: string, focusSlotId?: string) => {
+      setSelectedEventId(eventId);
+      setSelectedEventOcc(occurrenceKey || null);
+      setSelectedFocusSlotId(focusSlotId || null);
+    },
+    []
+  );
+
+  const handleLocateEventOnCalendar = useCallback((ev: EventDoc) => {
+    const targetDate = getEventPrimaryDateKey(ev);
+    if (!targetDate) return;
+    const dt = parseDateKey(targetDate);
+    setSelectedDateKey(targetDate);
+    setFocusMonthRequest({
+      year: dt.getFullYear(),
+      month: dt.getMonth(),
+      nonce: Date.now(),
+    });
+    setMobileTab('calendar');
+  }, []);
 
   const clearJoinParam = () => {
     setPendingJoinCode(null);
@@ -601,6 +647,8 @@ export default function App() {
   const performSignOut = async () => {
     await signOut(auth);
     setSelectedEventId(null);
+    setSelectedEventOcc(null);
+    setSelectedFocusSlotId(null);
     setCircleModalMode(null);
     setDismissedAnonBanner(false);
     setShowAnonLogoutConfirm(false);
@@ -618,6 +666,8 @@ export default function App() {
     setActiveCircleId(cid);
     localStorage.setItem(ACTIVE_CIRCLE_STORAGE_KEY, cid);
     setSelectedEventId(null);
+    setSelectedEventOcc(null);
+    setSelectedFocusSlotId(null);
   };
 
   // Loading state
@@ -810,7 +860,7 @@ export default function App() {
                 mobileTab === 'calendar' ? 'bg-white text-[#1E7A5B] shadow-xs' : 'text-[#7A6F62]'
               }`}
             >
-              <CalendarDays className="w-3.5 h-3.5" /> 休假重合日历
+              <CalendarDays className="w-3.5 h-3.5" /> 日程日历
             </button>
           </div>
         </div>
@@ -855,7 +905,17 @@ export default function App() {
                 currentUid={user.uid}
                 isAdmin={isAdmin}
                 availabilities={availabilities}
+                events={events}
+                rsvps={rsvps}
+                pollVotes={pollVotes}
+                members={members}
                 membersById={membersById}
+                selectedDateKey={selectedDateKey}
+                onSelectDateKey={setSelectedDateKey}
+                focusMonthRequest={focusMonthRequest}
+                onSelectEvent={(eventId, occKey, slotId) =>
+                  openEventDrawer(eventId, occKey, slotId)
+                }
                 onCreateEventForDate={(dateKey) => {
                   setEditingEvent(null);
                   setPrefillDate(dateKey);
@@ -877,7 +937,7 @@ export default function App() {
                 <div>
                   <h1 className="font-extrabold text-lg text-[#2D2A26]">活跃组局看板</h1>
                   <p className="text-xs text-[#8E8273]">
-                    置顶重点活动 · 凑时间投票 · 正在筹备的局
+                    置顶重点活动 · 凑时间投票 · 与左侧选中日期联动高亮
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
@@ -909,7 +969,7 @@ export default function App() {
                   <div className="text-4xl">🎈</div>
                   <div className="font-bold text-sm text-[#2D2A26]">还没有进行中的组局活动</div>
                   <p className="text-xs text-[#8E8273]">
-                    可以先在「休假重合日历」标记哪天有空，或者直接发起一场新聚会！
+                    可以先在「友局日程日历」标记哪天有空，或者直接发起一场新聚会！
                   </p>
                   <button
                     type="button"
@@ -946,6 +1006,13 @@ export default function App() {
                     // ackVersion ensures re-read after acknowledging an edit banner
                     const ackedEditMillis =
                       ackVersion >= 0 ? readAckedEditMillis(user.uid, activeCircle.id, ev.id) : 0;
+                    const dayEntry = selectedDayEntriesByEventId[ev.id];
+                    const selectedDateBadge = dayEntry
+                      ? `${Number(selectedDateKey.slice(5, 7))}月${Number(
+                          selectedDateKey.slice(8, 10)
+                        )}日当日`
+                      : null;
+                    const canLocate = Boolean(getEventPrimaryDateKey(ev));
 
                     return (
                       <EventCard
@@ -959,7 +1026,17 @@ export default function App() {
                         expensesCount={evExpenses.length}
                         ackedEditMillis={ackedEditMillis}
                         isUnread={isUnread}
-                        onSelect={() => setSelectedEventId(ev.id)}
+                        selectedDateBadge={selectedDateBadge}
+                        onLocateOnCalendar={
+                          canLocate ? () => handleLocateEventOnCalendar(ev) : undefined
+                        }
+                        onSelect={() =>
+                          openEventDrawer(
+                            ev.id,
+                            dayEntry?.occurrenceKey,
+                            dayEntry?.slot?.id
+                          )
+                        }
                       />
                     );
                   })}
@@ -1036,7 +1113,13 @@ export default function App() {
               : 0
           }
           onAckEdit={handleAckEdit}
-          onClose={() => setSelectedEventId(null)}
+          initialOccurrenceKey={selectedEventOcc}
+          focusSlotId={selectedFocusSlotId}
+          onClose={() => {
+            setSelectedEventId(null);
+            setSelectedEventOcc(null);
+            setSelectedFocusSlotId(null);
+          }}
           onEdit={() => {
             setEditingEvent(selectedEvent);
             setPrefillDate(null);

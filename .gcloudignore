@@ -21,3 +21,5 @@ node_modules/.cache/
 /docs/
 /README.md
 /memory/
+/CHANGELOG.md
+/.github/

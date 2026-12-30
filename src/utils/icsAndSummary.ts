@@ -1,5 +1,6 @@
 import type {
   AvailabilityDoc,
+  CandidateSlot,
   CarpoolDoc,
   ChecklistItemDoc,
   EventDoc,
@@ -88,6 +89,165 @@ export function doesAvailabilityMatchDate(avail: AvailabilityDoc, dateKey: strin
   if (avail.kind === 'single') return true;
   const weekday = parseDateKey(dateKey).getDay();
   return Array.isArray(avail.weekdays) && avail.weekdays.includes(weekday);
+}
+
+export type CalendarEventVisualStatus =
+  | 'locked'
+  | 'planning'
+  | 'recurring'
+  | 'polling'
+  | 'archived';
+
+export interface CalendarEventEntry {
+  event: EventDoc;
+  visualStatus: CalendarEventVisualStatus;
+  occurrenceKey: string; // 'once' for single/polling, 'YYYY-MM-DD' for recurring
+  slot: CandidateSlot | null; // non-null only for undecided polling candidate slots
+  dateKey: string;
+  isMultiDay: boolean;
+  dayIndex: number;
+  totalDays: number;
+}
+
+const CALENDAR_STATUS_PRIORITY: Record<CalendarEventVisualStatus, number> = {
+  locked: 1,
+  planning: 2,
+  recurring: 3,
+  polling: 4,
+  archived: 5,
+};
+
+export function getEventVisualStatus(event: EventDoc): CalendarEventVisualStatus {
+  if (event.status === 'archived') return 'archived';
+  if (event.timeMode === 'polling' && !event.selectedSlotId) return 'polling';
+  if (event.isLocked) return 'locked';
+  if (event.timeMode === 'recurring') return 'recurring';
+  return 'planning';
+}
+
+export function doesRecurringMatchDate(event: EventDoc, dateKey: string): boolean {
+  if (event.timeMode !== 'recurring') return false;
+  const rawBase = event.startAt
+    ? parseDateKey(event.startAt.slice(0, 10))
+    : event.createdAt?.toDate
+    ? event.createdAt.toDate()
+    : new Date();
+  const base = new Date(rawBase.getFullYear(), rawBase.getMonth(), rawBase.getDate());
+  const weekday = event.recurrenceWeekday;
+  const alignDiff = (weekday - base.getDay() + 7) % 7;
+  const anchor = new Date(base.getTime());
+  anchor.setDate(anchor.getDate() + alignDiff);
+
+  const target = parseDateKey(dateKey);
+  if (target.getDay() !== weekday) return false;
+  const diffDays = Math.round((target.getTime() - anchor.getTime()) / 86400000);
+  if (diffDays < 0) return false;
+  if (event.recurrenceFreq === 'biweekly') return diffDays % 14 === 0;
+  return true;
+}
+
+export function getEventEntriesForDate(events: EventDoc[], dateKey: string): CalendarEventEntry[] {
+  const entries: CalendarEventEntry[] = [];
+
+  for (const event of events) {
+    const visualStatus = getEventVisualStatus(event);
+
+    if (event.timeMode === 'polling' && !event.selectedSlotId) {
+      for (const slot of event.candidateSlots || []) {
+        if (slot.date === dateKey) {
+          entries.push({
+            event,
+            visualStatus,
+            occurrenceKey: 'once',
+            slot,
+            dateKey,
+            isMultiDay: false,
+            dayIndex: 1,
+            totalDays: 1,
+          });
+        }
+      }
+      continue;
+    }
+
+    if (event.timeMode === 'recurring') {
+      if (doesRecurringMatchDate(event, dateKey)) {
+        entries.push({
+          event,
+          visualStatus,
+          occurrenceKey: dateKey,
+          slot: null,
+          dateKey,
+          isMultiDay: false,
+          dayIndex: 1,
+          totalDays: 1,
+        });
+      }
+      continue;
+    }
+
+    let sDate = '';
+    let eDate = '';
+    if (event.startAt) {
+      sDate = event.startAt.slice(0, 10);
+      eDate = event.endAt ? event.endAt.slice(0, 10) : sDate;
+      if (eDate < sDate) eDate = sDate;
+    } else if (event.selectedSlotId) {
+      const winner = (event.candidateSlots || []).find((s) => s.id === event.selectedSlotId);
+      sDate = winner?.date || '';
+      eDate = sDate;
+    }
+
+    if (sDate && dateKey >= sDate && dateKey <= eDate) {
+      const startMs = parseDateKey(sDate).getTime();
+      const endMs = parseDateKey(eDate).getTime();
+      const targetMs = parseDateKey(dateKey).getTime();
+      const totalDays = Math.round((endMs - startMs) / 86400000) + 1;
+      const dayIndex = Math.round((targetMs - startMs) / 86400000) + 1;
+      entries.push({
+        event,
+        visualStatus,
+        occurrenceKey: 'once',
+        slot: null,
+        dateKey,
+        isMultiDay: totalDays > 1,
+        dayIndex,
+        totalDays,
+      });
+    }
+  }
+
+  entries.sort((a, b) => {
+    const pDiff = CALENDAR_STATUS_PRIORITY[a.visualStatus] - CALENDAR_STATUS_PRIORITY[b.visualStatus];
+    if (pDiff !== 0) return pDiff;
+    if (a.event.isPinned !== b.event.isPinned) return a.event.isPinned ? -1 : 1;
+    return (b.event.updatedAt?.toMillis?.() || 0) - (a.event.updatedAt?.toMillis?.() || 0);
+  });
+
+  return entries;
+}
+
+export function getEventPrimaryDateKey(event: EventDoc): string | null {
+  if (event.timeMode === 'polling' && !event.selectedSlotId) {
+    const dates = (event.candidateSlots || [])
+      .map((s) => s.date)
+      .filter(Boolean)
+      .sort();
+    if (dates.length === 0) return null;
+    const todayKey = toDateKey(new Date());
+    return dates.find((d) => d >= todayKey) || dates[0];
+  }
+  if (event.timeMode === 'recurring') {
+    return getUpcomingOccurrences(event, 1)[0] || null;
+  }
+  if (event.startAt) {
+    return event.startAt.slice(0, 10);
+  }
+  if (event.selectedSlotId) {
+    const winner = (event.candidateSlots || []).find((s) => s.id === event.selectedSlotId);
+    return winner?.date || null;
+  }
+  return null;
 }
 
 function escapeIcsText(val: string): string {
